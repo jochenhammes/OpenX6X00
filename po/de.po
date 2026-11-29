@@ -16001,6 +16001,11 @@ msgid "high SWR %s, the hold ends in %d min"
 msgstr "hohes SWR %s, die Sperre endet in %d Min"
 
 #: src/winlink.c
+#, c-format
+msgid "Winlink: TX %s again; the SWR protection still stops a transmission with a high SWR"
+msgstr "Winlink: TX %s wieder frei; der SWR-Schutz stoppt eine Aussendung mit hohem SWR weiterhin"
+
+#: src/winlink.c
 msgid "the screen is dark"
 msgstr ""
 
@@ -16047,6 +16052,17 @@ msgstr ""
 #: src/winlink_mail.c
 msgid "Sent"
 msgstr ""
+
+#. not in the list: a line or a word of a longer text
+#: src/winlink_mail.c
+#, c-format
+msgid "on %s"
+msgstr "auf %s"
+
+#: src/winlink_mail.c
+#, c-format
+msgid "near %s"
+msgstr "nahe %s"
 
 #: src/winlink_mail.c
 #, c-format
@@ -16414,6 +16430,15 @@ msgid "Winlink off"
 msgstr ""
 
 #: src/winlink_mail.c
+msgid "Antenna OK: the hold ends - OK: it stays, the app is free"
+msgstr "Antenne OK: Sperre endet - OK: sie bleibt, die App ist frei"
+
+#: src/winlink_mail.c
+#, c-format
+msgid "#%06x No TX %s for %d min after a high SWR:# SWR hold (page 3) ends it"
+msgstr "#%06x Kein TX %s für %d Min nach hohem SWR:# SWR-Sperre (Seite 3) hebt sie auf"
+
+#: src/winlink_mail.c
 #, c-format
 msgid "#%06x Modem: switching to %s...# %s"
 msgstr ""
@@ -16550,6 +16575,14 @@ msgid "(MAIL 3:3)"
 msgstr ""
 
 #: src/winlink_mail.c
+msgid ""
+"SWR hold:\n"
+"end"
+msgstr ""
+"SWR-Sperre:\n"
+"aufheben"
+
+#: src/winlink_mail.c
 msgid "(READ 1:1)"
 msgstr ""
 
@@ -16566,6 +16599,26 @@ msgstr ""
 #: src/winlink_mail.c
 msgid "(CONNECT 2:2)"
 msgstr ""
+
+#: src/winlink_mail.c
+msgid "(HIGH SWR)"
+msgstr "(HOHES SWR)"
+
+#: src/winlink_mail.c
+msgid ""
+"Antenna OK:\n"
+"TX again"
+msgstr ""
+"Antenne OK:\n"
+"wieder TX"
+
+#: src/winlink_mail.c
+msgid ""
+"OK, keep\n"
+"the hold"
+msgstr ""
+"OK, Sperre\n"
+"behalten"
 
 #: src/winlink_mail.c
 msgid "(LINK 1:1)"
@@ -16886,6 +16939,30 @@ msgstr ""
 #, c-format
 msgid "#%06x Not listening:# %s"
 msgstr ""
+
+#: src/winlink_mail.c
+#, c-format
+msgid ""
+"#%06x High SWR stopped a Winlink transmission %s.#\n"
+"\n"
+"The radio sends nothing there for %d more min, so the modem's tries do not go out into the same fault. Check the antenna, the tuner and the cable.\n"
+"\n"
+"Antenna OK: Winlink transmits there again at once; the SWR protection still stops a transmission with a high SWR. OK: the hold stays, the app is free meanwhile (other bands can be called)."
+msgstr ""
+"#%06x Hohes SWR hat eine Winlink-Aussendung %s gestoppt.#\n"
+"\n"
+"Dort sendet das Radio noch %d Min nichts, damit die Versuche des Modems nicht in denselben Fehler gehen. Antenne, Tuner und Kabel prüfen.\n"
+"\n"
+"Antenne OK: Winlink sendet dort sofort wieder; der SWR-Schutz stoppt eine Aussendung mit hohem SWR weiterhin. OK: die Sperre bleibt, die App ist solange frei (andere Bänder lassen sich rufen)."
+
+#: src/winlink_mail.c
+msgid "No SWR hold"
+msgstr "Keine SWR-Sperre"
+
+#: src/winlink_mail.c
+#, c-format
+msgid "#%06x SWR hold ended:# Winlink transmits %s again"
+msgstr "#%06x SWR-Sperre aufgehoben:# Winlink sendet %s wieder"
 
 #: src/wr12.c
 msgid "ERROR"
@@ -17880,10 +17957,6 @@ msgstr "Nordwest"
 #. not in the list: a line or a word of a longer text
 msgid "nothing"
 msgstr "nichts"
-
-#. not in the list: a line or a word of a longer text
-msgid "on %s"
-msgstr "auf %s"
 
 #. not in the list: a line or a word of a longer text
 msgid "open"

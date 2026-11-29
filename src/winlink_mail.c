@@ -209,6 +209,29 @@ static char     listen_end[160];     /* why it ended, other than Listen off */
 static bool     incoming;            /* a station called: Pat's session under way, not one begun here */
 static char     incoming_call[24];
 
+/* The SWR hold (winlink_swr_hold): each one shown once, as a notice to acknowledge, over whatever view is open. The
+ * number acknowledged lasts across the app's openings */
+static unsigned  swr_acked_seq;
+static bool      swr_notice_on;
+static lv_obj_t *swr_box;
+static void      swr_notice_show(void);
+
+/* winlink_swr_hold's place ("on 30m", "near 7.250.000 MHz") in the language: winlink.c writes it in English for the
+ * logs and the radio file, which x6100-winlink reads */
+static int swr_hold_here(char *where, size_t n) {
+    char en[32];
+    int  left = winlink_swr_hold(en, sizeof(en), NULL);
+
+    if (!strncmp(en, "on ", 3)) {
+        snprintf(where, n, _("on %s"), en + 3);
+    } else if (!strncmp(en, "near ", 5)) {
+        snprintf(where, n, _("near %s"), en + 5);
+    } else {
+        snprintf(where, n, "%s", en);
+    }
+    return left;
+}
+
 static void show(void);
 static void refresh(void);
 static void set_view(view_t v);
@@ -1484,10 +1507,18 @@ static void show(void) {
     }
     lv_label_set_text(frame.head_right, right);
 
+    char hold_where[48];
+    int  hold_left = swr_hold_here(hold_where, sizeof(hold_where));
+
     if (note[0] && time(NULL) < note_until) {
         lv_label_set_text(frame.status, note);
     } else if (confirm_until && time(NULL) < confirm_until) {
         /* the note says it */
+    } else if (swr_notice_on) {
+        lv_label_set_text(frame.status, "Antenna OK: the hold ends - OK: it stays, the app is free");
+    } else if (hold_left && (view == V_LIST || view == V_GATEWAYS || view == V_SESSION)) {
+        lv_label_set_text_fmt(frame.status, "#%06x No TX %s for %d min after a high SWR:# SWR hold (page 3) ends it",
+                              theme_hex(TC_warn), hold_where, (hold_left + 59) / 60);
     } else if (modem_moving && view == V_LIST) {
         char t[160];
 
@@ -1648,12 +1679,15 @@ static button_data_t btn_l3      = {.type = BTN_TEXT, .label = "(MAIL 3:3)", .pr
                                     .hold = button_prev_page_cb, .next = &page_list_1, .prev = &page_list_2};
 static button_data_t btn_listen  = {.type = BTN_TEXT_FN, .label_fn = listen_view_label, .press = listen_view_cb};
 static button_data_t btn_close3  = {.type = BTN_TEXT, .label = "Close", .press = close_cb};
+static void          swr_release_cb(button_data_t *b);
+static void          swr_keep_cb(button_data_t *b);
+static button_data_t btn_swr     = {.type = BTN_TEXT, .label = "SWR hold:\nend", .press = swr_release_cb};
 
 static buttons_page_t page_list_1 = {{&btn_l1, &btn_box, &btn_new, &btn_conn, &btn_close}};
 /* Close is on pages 1 and 3 (and Esc): the five buttons of page 2 are taken */
 static buttons_page_t page_list_2 = {{&btn_l2, &btn_onoff, &btn_modem, &btn_pass, &btn_refresh}};
 /* Listen on a page of its own, away from the buttons pressed every day: it makes the radio transmit (#357) */
-static buttons_page_t page_list_3 = {{&btn_l3, &btn_listen, NULL, NULL, &btn_close3}};
+static buttons_page_t page_list_3 = {{&btn_l3, &btn_listen, &btn_swr, NULL, &btn_close3}};
 
 static button_data_t  btn_rd      = {.type = BTN_TEXT, .label = "(READ 1:1)"};
 static button_data_t  btn_reply   = {.type = BTN_TEXT, .label = "Reply", .press = reply_cb};
@@ -1681,7 +1715,14 @@ static button_data_t  btn_gp2     = {.type = BTN_TEXT, .label = "(CONNECT 2:2)",
                                      .hold = button_prev_page_cb, .next = &page_gateways, .prev = &page_gateways};
 static button_data_t  btn_after   = {.type = BTN_TEXT_FN, .label_fn = after_label, .press = after_cb};
 static button_data_t  btn_back4   = {.type = BTN_TEXT, .label = "Back", .press = back_cb};
-static buttons_page_t page_gateways_2 = {{&btn_gp2, &btn_after, NULL, NULL, &btn_back4}};
+static button_data_t  btn_swr2    = {.type = BTN_TEXT, .label = "SWR hold:\nend", .press = swr_release_cb};
+static buttons_page_t page_gateways_2 = {{&btn_gp2, &btn_after, &btn_swr2, NULL, &btn_back4}};
+
+/* The notice after a high SWR stopped a Winlink transmission */
+static button_data_t  btn_sw      = {.type = BTN_TEXT, .label = "(HIGH SWR)"};
+static button_data_t  btn_sw_end  = {.type = BTN_TEXT, .label = "Antenna OK:\nTX again", .press = swr_release_cb};
+static button_data_t  btn_sw_keep = {.type = BTN_TEXT, .label = "OK, keep\nthe hold", .press = swr_keep_cb};
+static buttons_page_t page_swr    = {{&btn_sw, &btn_sw_end, NULL, &btn_sw_keep}};
 
 static button_data_t  btn_sp      = {.type = BTN_TEXT, .label = "(LINK 1:1)"};
 static button_data_t  btn_abort   = {.type = BTN_TEXT, .label = "Abort", .press = abort_cb};
@@ -1716,6 +1757,18 @@ static void load_page(void) {
             buttons_load_page(&page_prompt);
         }
         return;
+    }
+    if (swr_notice_on) {
+        if (cur != &page_swr) {
+            buttons_load_page(&page_swr);
+        }
+        return;
+    }
+    {
+        bool none = !winlink_swr_hold(NULL, 0, NULL);
+
+        buttons_disabled(&btn_swr, none);
+        buttons_disabled(&btn_swr2, none);
     }
     switch (view) {
         case V_LIST:
@@ -2754,6 +2807,11 @@ static void connect_cb(button_data_t *b) {
         return;
     }
     plain(call, sizeof(call), jstr(g, "call"));
+    if (winlink_swr_hold_covers(gw_hz(g) ? gw_hz(g) : (int32_t)cparam_i_get(cfg_fg_freq))) {
+        swr_acked_seq = ~0u;    /* shown again, with its two answers */
+        swr_notice_show();
+        return;
+    }
     if (gw_hz(g)) {
         /* The first press (#322): the radio on the gateway's frequency, nothing sent, for as long as the antenna
          * tuner takes. The second press, for the same gateway with the radio still there, calls; another gateway
@@ -3162,6 +3220,116 @@ static void click_cb(lv_event_t *e) {
     }
 }
 
+/* ---- The SWR hold ------------------------------------------------------------------------------------------------- */
+
+static void swr_notice_text(void) {
+    char where[48];
+    int  left = swr_hold_here(where, sizeof(where));
+
+    if (!swr_box) {
+        return;
+    }
+    lv_label_set_text_fmt(lv_obj_get_child(swr_box, 0),
+                          "#%06x High SWR stopped a Winlink transmission %s.#\n\n"
+                          "The radio sends nothing there for %d more min, so the modem's tries do not go out into the "
+                          "same fault. Check the antenna, the tuner and the cable.\n\n"
+                          "Antenna OK: Winlink transmits there again at once; the SWR protection still stops a "
+                          "transmission with a high SWR. OK: the hold stays, the app is free meanwhile (other bands "
+                          "can be called).",
+                          theme_hex(TC_warn), where, (left + 59) / 60);
+}
+
+static void swr_notice_hide(void) {
+    unsigned seq;
+
+    winlink_swr_hold(NULL, 0, &seq);
+    swr_acked_seq = seq;
+    swr_notice_on = false;
+    if (swr_box) {
+        lv_obj_del(swr_box);
+        swr_box = NULL;
+    }
+    load_page();
+    show();
+}
+
+/* Over the view, whatever it is: the body's children are not touched, the view goes on under it */
+static void swr_notice_show(void) {
+    lv_obj_t *l;
+
+    if (swr_notice_on || !body) {
+        return;
+    }
+    swr_notice_on = true;
+    swr_box       = lv_obj_create(dialog.obj);
+    lv_obj_remove_style_all(swr_box);
+    lv_obj_add_style(swr_box, &popup_style, 0);
+    lv_obj_set_style_bg_opa(swr_box, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(swr_box, 14, 0);
+    lv_obj_set_pos(swr_box, APP_FRAME_X + 20, APP_FRAME_BODY_Y + 4);
+    lv_obj_set_size(swr_box, APP_FRAME_W - 40, APP_FRAME_BODY_H - 8);
+    lv_obj_clear_flag(swr_box, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    l = lv_label_create(swr_box);
+    lv_obj_set_style_text_font(l, &sony_20, 0);
+    lv_obj_set_style_text_color(l, TC(text), 0);
+    lv_label_set_recolor(l, true);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(l, APP_FRAME_W - 40 - 28);
+    swr_notice_text();
+    voice_say_text_fmt("High SWR: Winlink holds the transmitter");     /* the voices are English (po/README.md) */
+    load_page();
+    show();
+}
+
+/* "Antenna OK" on the notice, and "SWR hold: end" on the list's page 3 and the gateways' page 2 */
+static void swr_release_cb(button_data_t *b) {
+    char where[48];
+
+    (void)b;
+    if (popup_first()) {
+        return;
+    }
+    if (!swr_hold_here(where, sizeof(where))) {
+        if (swr_notice_on) {
+            swr_notice_hide();
+        }
+        say("No SWR hold");
+        return;
+    }
+    winlink_swr_hold_release();
+    if (swr_notice_on) {
+        swr_notice_hide();
+    } else {
+        load_page();
+    }
+    say("#%06x SWR hold ended:# Winlink transmits %s again", theme_hex(TC_ok), where);
+}
+
+/* "OK" on the notice: seen; the hold stays, and the status line says how long */
+static void swr_keep_cb(button_data_t *b) {
+    (void)b;
+    swr_notice_hide();
+}
+
+/* Each second: a hold that began (or was on when the app opened) and is not acknowledged yet is shown; the notice
+ * counts its minutes down and goes when the hold ends by itself */
+static void swr_watch(void) {
+    unsigned seq;
+    int      left = winlink_swr_hold(NULL, 0, &seq);
+
+    if (swr_notice_on) {
+        if (!left) {
+            swr_notice_hide();
+        } else {
+            swr_notice_text();
+        }
+    } else if (left && seq != swr_acked_seq && !prompt_on && !osk_open_now) {
+        swr_notice_show();
+    } else if (!left != (bool)btn_swr.disabled) {
+        load_page();     /* SWR hold: end is pressable while there is one */
+    }
+}
+
 /* ---- Open, close, the timer -------------------------------------------------------------------------------------- */
 
 static void timer_cb(lv_timer_t *t) {
@@ -3169,6 +3337,7 @@ static void timer_cb(lv_timer_t *t) {
 
     (void)t;
     keep_editing();
+    swr_watch();
     if (sess_result_status_at > 0 && now >= sess_result_status_at) {
         sess_result_status_at = -1;      /* view_done takes the supervisor's last_text */
         refresh();
@@ -3254,6 +3423,8 @@ static void destruct_cb(void) {
         prompt_on            = false;
         prompt_password_open = false;
     }
+    swr_notice_on = false;  /* not acknowledged: shown again at the next opening while the hold is on */
+    swr_box       = NULL;   /* deleted with the dialog's object */
     if (timer) {
         lv_timer_del(timer);
         timer = NULL;

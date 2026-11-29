@@ -8576,11 +8576,21 @@ web mailbox.
   and messages waiting at the gateway over Pat's size limit (Get all, Get
   small or Later). A question answered in the web mailbox goes away on the
   radio.
+- High SWR (from v0.3.14): when the SWR protection stops a Winlink
+  transmission, the radio holds Winlink's transmitter on that band for 5
+  minutes (see [Winlink](#winlink)). The app shows it at once, or when it is
+  opened, as a notice with two answers: Antenna OK ends the hold, and
+  Winlink transmits there again (the SWR protection still stops a
+  transmission with a high SWR); OK keeps it, and the app is free meanwhile:
+  read, write, call a gateway on another band. The status line counts the
+  hold down, SWR hold: end on page 3 (and on the gateways' page 2) ends it
+  later, and Connect on a gateway in the hold shows the notice again rather
+  than calling into the same fault.
 - Page 2: Winlink On or Off (as the Winlink page's Enabled; Pat and the
   modem start with the radio from then on), Modem, the Winlink password
   (kept on the radio and never shown, as the Winlink page keeps it; Pat
   starts again with it) and Refresh. Close is on pages 1 and 3; page 3 has
-  Listen (below). The callsign is the
+  Listen (below) and SWR hold: end. The callsign is the
   radio's (Settings > General) unless the Winlink page sets another; the
   bandwidths and the VARA HF licence tick are set on the Winlink page.
 - Modem (from v0.3.14; issues #322, #323) goes through the modems on the

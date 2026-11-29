@@ -16511,6 +16511,11 @@ msgid "high SWR %s, the hold ends in %d min"
 msgstr "ROE alta %s, la espera termina en %d min"
 
 #: src/winlink.c
+#, c-format
+msgid "Winlink: TX %s again; the SWR protection still stops a transmission with a high SWR"
+msgstr ""
+
+#: src/winlink.c
 msgid "the screen is dark"
 msgstr "la pantalla está apagada"
 
@@ -16557,6 +16562,17 @@ msgstr "Salida"
 #: src/winlink_mail.c
 msgid "Sent"
 msgstr "Enviados"
+
+#. not in the list: a line or a word of a longer text
+#: src/winlink_mail.c
+#, c-format
+msgid "on %s"
+msgstr "en %s"
+
+#: src/winlink_mail.c
+#, c-format
+msgid "near %s"
+msgstr ""
 
 #: src/winlink_mail.c
 #, c-format
@@ -16930,6 +16946,15 @@ msgid "Winlink off"
 msgstr "Winlink apagado"
 
 #: src/winlink_mail.c
+msgid "Antenna OK: the hold ends - OK: it stays, the app is free"
+msgstr ""
+
+#: src/winlink_mail.c
+#, c-format
+msgid "#%06x No TX %s for %d min after a high SWR:# SWR hold (page 3) ends it"
+msgstr ""
+
+#: src/winlink_mail.c
 #, c-format
 msgid "#%06x Modem: switching to %s...# %s"
 msgstr "#%06x Módem: cambiando a %s...# %s"
@@ -17072,6 +17097,12 @@ msgid "(MAIL 3:3)"
 msgstr "(CORREO 3:3)"
 
 #: src/winlink_mail.c
+msgid ""
+"SWR hold:\n"
+"end"
+msgstr ""
+
+#: src/winlink_mail.c
 msgid "(READ 1:1)"
 msgstr "(LEER 1:1)"
 
@@ -17090,6 +17121,22 @@ msgstr "(CONECTAR 1:2)"
 #: src/winlink_mail.c
 msgid "(CONNECT 2:2)"
 msgstr "(CONECTAR 2:2)"
+
+#: src/winlink_mail.c
+msgid "(HIGH SWR)"
+msgstr ""
+
+#: src/winlink_mail.c
+msgid ""
+"Antenna OK:\n"
+"TX again"
+msgstr ""
+
+#: src/winlink_mail.c
+msgid ""
+"OK, keep\n"
+"the hold"
+msgstr ""
 
 #: src/winlink_mail.c
 msgid "(LINK 1:1)"
@@ -17418,6 +17465,25 @@ msgstr "#%06x Sin escucha:# sin indicativo, póngalo en la página Winlink"
 #, c-format
 msgid "#%06x Not listening:# %s"
 msgstr "#%06x Sin escucha:# %s"
+
+#: src/winlink_mail.c
+#, c-format
+msgid ""
+"#%06x High SWR stopped a Winlink transmission %s.#\n"
+"\n"
+"The radio sends nothing there for %d more min, so the modem's tries do not go out into the same fault. Check the antenna, the tuner and the cable.\n"
+"\n"
+"Antenna OK: Winlink transmits there again at once; the SWR protection still stops a transmission with a high SWR. OK: the hold stays, the app is free meanwhile (other bands can be called)."
+msgstr ""
+
+#: src/winlink_mail.c
+msgid "No SWR hold"
+msgstr ""
+
+#: src/winlink_mail.c
+#, c-format
+msgid "#%06x SWR hold ended:# Winlink transmits %s again"
+msgstr ""
 
 #: src/wr12.c
 msgid "ERROR"
@@ -18752,10 +18818,6 @@ msgstr "noroeste"
 #. not in the list: a line or a word of a longer text
 msgid "nothing"
 msgstr "nada"
-
-#. not in the list: a line or a word of a longer text
-msgid "on %s"
-msgstr "en %s"
 
 #. not in the list: a line or a word of a longer text
 msgid "open"
