@@ -65,6 +65,18 @@ void winlink_init(void);
  * than a minute ago (a connection under way, as the keys go by it). Any thread: TUNE for an external tuner asks */
 bool winlink_busy(void);
 
+/* The hold after the SWR protection stopped a Winlink transmission: no key on its band (and near its frequency) for 5
+ * minutes. Seconds left, 0 none; where it is ("on 30m"), and the number of the hold, which a new one changes, so that
+ * APP > Mail shows each once. Any thread */
+int winlink_swr_hold(char *where, size_t n, unsigned *seq);
+
+/* The hold is on and covers a key on hz */
+bool winlink_swr_hold_covers(int32_t hz);
+
+/* The operator checked the antenna and says so (APP > Mail): the hold ends now and Winlink keys there again. The SWR
+ * protection still stops a transmission whose SWR is too high, and a new hold begins. Any thread */
+void winlink_swr_hold_release(void);
+
 /* APP > Mail's Connect (#322), the LVGL thread. The first press: the radio on a gateway's dial frequency hz, in USB-D
  * as for Pat's QSY, nothing transmitted, so the antenna tuner can be run there before the call. False, and why (n
  * bytes), when the radio may not go there: on the air, an app or LOCK holds the frequency, not one it can tune, or Pat

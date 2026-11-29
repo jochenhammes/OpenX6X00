@@ -18,6 +18,8 @@
  *    WL_APP       a file: while it is there, its text is the digital app open (FT8...), else none is
  *    WL_SWR       a file: when it is there during a key, the SWR protection stops that key as radio.c's does (a trip
  *                 counted, the radio unkeyed, "TX stopped: SWR 3.0"), and the file goes: one trip each
+ *    WL_SWR_END   a file: at the next look at the trips (a key's), the operator ends the SWR hold as APP > Mail's
+ *                 "Antenna OK" does (winlink_swr_hold_release), and the file goes
  *    WL_SWR_LATE  a file: a trip counted at the next look at the trips (radio_swr_trips), outside any key, and the
  *                 file goes: as swr_trip_cb counts one the LVGL thread runs after the key ended, or another
  *                 transmission's (a PTT, FT8)
@@ -129,9 +131,15 @@ static void swr_trip_count(void) {
     atomic_fetch_add(&swr_trips, 1);
 }
 
-/* WL_SWR_LATE there: a trip counted now */
+void winlink_swr_hold_release(void);
+
+/* WL_SWR_LATE there: a trip counted now. WL_SWR_END there: the hold ended, as by the operator */
 unsigned radio_swr_trips(void) {
     const char *path = getenv("WL_SWR_LATE");
+    const char *end  = getenv("WL_SWR_END");
+
+    if (end && *end && unlink(end) == 0)
+        winlink_swr_hold_release();
 
     if (path && *path && unlink(path) == 0)
         swr_trip_count();

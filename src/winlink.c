@@ -164,7 +164,8 @@ static struct {
 /* The worker's, kept from one connection to the next */
 static uint64_t unkey_ms;           /* our last transmission ended */
 static int32_t  unkey_hz;           /* where it went out */
-static atomic_ullong swr_trip_ms;   /* the SWR protection stopped one, 0 never (the radio file reads it) */
+static atomic_ullong swr_trip_ms;   /* the SWR protection stopped one, 0 never or released (the radio file reads it) */
+static atomic_uint   swr_hold_seq;  /* each hold begun: APP > Mail shows each one once (winlink_swr_hold) */
 static atomic_int    swr_trip_hz;   /* where that one went out: the hold is there (swr_hold_covers) */
 static unsigned key_trips;          /* radio_swr_trips() when our last key began */
 static atomic_bool keying;          /* the worker transmits: on_air() may not show it yet, or no more */
@@ -729,11 +730,12 @@ static void *tx_thread(void *arg) {
             continue;
         }
         pthread_mutex_unlock(&ses.lock);
-        const char *no = tx_refused();
+        const char *no   = tx_refused();
+        bool        held = false;
 
         if (!no) {
             atomic_store(&keying, true);    /* a QSY Pat asks from now on waits for the end of this key */
-            if ((no = tx_off_freq()) || (no = swr_held(ses.key_hz)))
+            if ((no = tx_off_freq()) || (held = (no = swr_held(ses.key_hz)) != NULL))
                 atomic_store(&keying, false);
         }
         pthread_mutex_lock(&ses.lock);
@@ -745,7 +747,18 @@ static void *tx_thread(void *arg) {
             pthread_mutex_unlock(&ses.lock);
             LV_LOG_WARN("winlink: not keyed, %s", no);
             said_refused(no);
-            if (now_ms() - said > 3000) {   /* once, not for every retry */
+            if (held) {
+                /* The modem tries again every few seconds for as long as the call lasts: the hold is said once
+                 * for each of its minutes left, the words changing, not every 3 s. APP > Mail shows it and can
+                 * release it (winlink_swr_hold_release) */
+                static char said_hold[128];
+
+                if (strcmp(said_hold, no)) {
+                    snprintf(said_hold, sizeof(said_hold), "%s", no);
+                    said = now_ms();
+                    msg_schedule_text_fmt("Winlink: no TX, %s", no);
+                }
+            } else if (now_ms() - said > 3000) {   /* once, not for every retry */
                 said = now_ms();
                 msg_schedule_text_fmt("Winlink: no TX, %s", no);
             }
@@ -1491,6 +1504,7 @@ static void swr_hold_begin(void) {
     key_trips = radio_swr_trips();      /* counted once */
     atomic_store(&swr_trip_hz, unkey_hz);   /* before the time: whoever reads the new time reads where too */
     atomic_store(&swr_trip_ms, unkey_ms);
+    atomic_fetch_add(&swr_hold_seq, 1);
     swr_hold_where(where, sizeof(where), unkey_hz);
     LV_LOG_WARN("winlink: SWR trip on %d Hz, no TX %s for %d minutes", (int)unkey_hz, where, SWR_HOLD_MS / 60000);
     msg_schedule_text_fmt("Winlink: no TX %s for %d minutes, check the antenna", where, SWR_HOLD_MS / 60000);
@@ -1508,6 +1522,31 @@ static const char *swr_held(int32_t hz) {
     snprintf(why, sizeof(why), "high SWR %s, the hold ends in %d min", swr_hold_where(where, sizeof(where), trip),
              (left + 59) / 60);
     return why;
+}
+
+int winlink_swr_hold(char *where, size_t n, unsigned *seq) {
+    int left = swr_hold_left_s();       /* before the place, as swr_held reads them */
+
+    if (seq)
+        *seq = atomic_load(&swr_hold_seq);
+    if (where && n)
+        swr_hold_where(where, n, atomic_load(&swr_trip_hz));
+    return left;
+}
+
+bool winlink_swr_hold_covers(int32_t hz) {
+    return swr_hold_left_s() && swr_hold_covers(atomic_load(&swr_trip_hz), hz);
+}
+
+void winlink_swr_hold_release(void) {
+    char where[32];
+
+    if (!swr_hold_left_s())
+        return;
+    swr_hold_where(where, sizeof(where), atomic_load(&swr_trip_hz));
+    atomic_store(&swr_trip_ms, 0);     /* the radio file says swr_hold=0 from its next second on */
+    LV_LOG_USER("winlink: the SWR hold %s released by the operator", where);
+    msg_schedule_text_fmt("Winlink: TX %s again; the SWR protection still stops a transmission with a high SWR", where);
 }
 
 /* The file's lines into buf */

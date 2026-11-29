@@ -8285,7 +8285,13 @@ Connecting to a gateway:
   30m: no TX there for 5 minutes, until 14:32; another band transmits").
   A tune or an SWR scan does not end the hold: the scan's carrier is 1 W,
   and the SWR protection watches the transmissions themselves, at their
-  power.
+  power. The hold is said on the screen once for each of its minutes, not
+  at each of the modem's tries (up to v0.3.13 every 3 s, as long as the
+  call went on). Once the antenna is checked, [APP > Mail](#mail-on-the-radio)
+  ends the hold: its notice's Antenna OK, or SWR hold: end on the list's
+  page 3 or the gateways' page 2. Winlink then transmits there at once; the
+  SWR protection still stops a transmission with a high SWR, and a new hold
+  begins.
 - Close the radio's digital apps first. While one is open (FT8, FT4, JS8,
   WSPR, PSK, Olivia, JTTY, RTTY, SSTV, WeFax, NavTex) it holds the radio's
   frequency, mode and audio: Winlink does not key ("Winlink: no TX, FT8 is

@@ -9,7 +9,8 @@ was resampled from the session's rate), the key limit, the hellos refused (rate,
 the hello (ignored) and a second hello (ignored). XARA's way of sending (its x6x00 backend, tools/xara): the audio
 in 10 ms T messages on the wall clock, none ahead of it, the first right after P 1, silence to the end of its PTT
 tail, then P 0: played whole. A digital app opened during a key: stopped, the next key
-refused. An SWR trip during a key: the hold on that band and near its frequency, another band keys (#147); one
+refused. An SWR trip during a key: the hold on that band and near its frequency, another band keys (#147), the
+modem's tries in it said on the screen once, not at each, and the hold ended by the operator (APP > Mail); one
 counted as a key ends is that key's, one counted seconds later another transmission's, no hold. And the radio
 file the Winlink page reads: Winlink's cap of 7 W, 5 W with the X6200 on its battery. APP > Mail's Connect, step
 by step (#322), and its Listen (#357): the listen file Pat reads, kept fresh while the app looks each second, gone
@@ -67,9 +68,11 @@ class Host:
         self.app = os.path.join(tmp, name + ".app")
         self.swr = os.path.join(tmp, name + ".swr")
         self.swr_late = os.path.join(tmp, name + ".swr_late")
+        self.swr_end_file = os.path.join(tmp, name + ".swr_end")
         self.rig_port = rig_port
         env = dict(os.environ, WL_SOCK=self.sock, WL_RIG_PORT=str(rig_port), WL_PLAYED=self.played, WL_TONE="1000",
-                   WL_APP=self.app, WL_SWR=self.swr, WL_SWR_LATE=self.swr_late, **(env or {}))
+                   WL_APP=self.app, WL_SWR=self.swr, WL_SWR_LATE=self.swr_late,
+                   WL_SWR_END=self.swr_end_file, **(env or {}))
         # here: the radio file is build/radio (stub_env.h)
         self.p = subprocess.Popen([os.path.join(HERE, "winlink_host")], env=env, stderr=open(self.log, "w"), cwd=HERE)
         for _ in range(100):
@@ -106,6 +109,10 @@ class Host:
     def swr_trip_late(self):
         """A trip the GUI counts at its next look, outside any key (WL_SWR_LATE)"""
         open(self.swr_late, "w").close()
+
+    def swr_end(self):
+        """The operator ends the SWR hold, as APP > Mail's "Antenna OK" (WL_SWR_END), at the next key"""
+        open(self.swr_end_file, "w").close()
 
     def tune(self, hz):
         """Pat's QSY through the rigctld: its answer, "RPRT 0" once the radio is there"""
@@ -593,6 +600,38 @@ def main():
             tx += 1
             played, stopped = host.wait_played(tx)
             check(not stopped, f"keys there ({len(played)} samples)")
+
+            print("the modem's tries in the hold: the screen says it once a minute, not at each try; the operator "
+                  "ends the hold (APP > Mail): the next key goes out")
+            check(host.tune(7300000) == "RPRT 0", "back to 7.300.000 MHz, in the hold")
+            said = "Winlink: no TX, high SWR near 7.250.000 MHz, the hold ends in 5 min"
+            before = host.text().count(said)
+            refused = host.text().count("winlink: not keyed, high SWR near 7.250.000 MHz")
+            for i in range(3):
+                m.transmit(12000, 0.5)
+                check(host.wait_log("winlink: not keyed, high SWR near 7.250.000 MHz", refused + i + 1),
+                      f"try {i + 1}: refused")
+            time.sleep(4)       # past the 3 s the other refusals are said again after
+            m.transmit(12000, 0.5)
+            check(host.wait_log("winlink: not keyed, high SWR near 7.250.000 MHz", refused + 4), "try 4: refused")
+            time.sleep(0.5)
+            check(host.text().count(said) == max(before, 1),
+                  f"said once on the screen for the four tries ({host.text().count(said)})")
+            check(host.played_count() == tx, "and none keyed")
+            host.swr_end()
+            m.transmit(12000, 0.5)
+            tx += 1
+            played, stopped = host.wait_played(tx)
+            check(not stopped, f"the hold ended by the operator: the next key goes out ({len(played)} samples)")
+            check(host.wait_log("winlink: the SWR hold near 7.250.000 MHz released by the operator"), "said in the log")
+            check(host.wait_log("Winlink: TX near 7.250.000 MHz again"), "and on the screen")
+            ok, radio = host.wait_radio({"swr_hold": "0"})
+            check(ok, f"the radio file: no hold ({radio})")
+            check(host.tune(7400000) == "RPRT 0", "back to 7.400.000 MHz")
+            m.transmit(12000, 0.5)
+            tx += 1
+            played, stopped = host.wait_played(tx)
+            check(not stopped, f"keys there, for the next part ({len(played)} samples)")
 
             print("a trip counted as a key ends is that key's, one 2.5 s later another transmission's (#147)")
             host.swr_trip_late()
