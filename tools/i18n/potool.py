@@ -34,9 +34,10 @@ SKIP_FILES = {'src/i18n.cpp', 'src/i18n.h', 'src/i18n_hook.h', 'src/navtex/dsc.c
               'src/avi_writer.c', 'src/tci_ws.c', 'src/theme.c', 'src/theme.h',   # the themes' names stay theirs
               'src/adif.c'}   # the log file's field names
 
-# a text handed to one of these is not shown
+# a text handed to one of these is not shown; voice_* and say_sel speak, and the voices are English: what they are
+# given is spoken as it is, never through the language (src/voice.cpp)
 SKIP_CALLS = re.compile(
-    r'^(LV_LOG_\w*|f?printf|fputs|puts|perror|syslog|v?dprintf|fopen|freopen|open|openat|popen|system|getenv|setenv|'
+    r'^(voice_\w+|say_sel|LV_LOG_\w*|f?printf|fputs|puts|perror|syslog|v?dprintf|fopen|freopen|open|openat|popen|system|getenv|setenv|'
     r'str(n|case|ncase)?cmp|strn?case|strstr|strcasestr|strchr|strrchr|strspn|strcspn|strtok\w*|s?scanf|sqlite3_\w+|'
     r'cJSON_\w+|json_\w+|vnet_send|\w*_json\w*|remote_\w*send\w*|tci_\w*send\w*|send_\w+|reply\w*|log_\w+|\w+_log|\w+_log_\w*|'
     r'base_guard_log|unlink|rename|remove|mkdir|rmdir|access|stat|lstat|opendir|chdir|exec\w*|spawn\w*|run_cmd\w*|'
@@ -68,6 +69,8 @@ def not_shown(s):
     if t.startswith(('{', '[', '<', '\\x', '=', '&')) or '":' in t or '</' in t:
         return True
     if re.match(r'^[a-z0-9_.\-]+$', t) and ('_' in t or '.' in t or '-' in t):   # theme_name, x6100.local, wf-mode
+        return True
+    if re.match(r'^[a-z0-9\-]+,[a-z0-9.\-]+$', t):  # a device tree's "compatible" (vendor,device)
         return True
     if re.match(r'^[a-z][a-z0-9]*$', t):            # a word in small letters alone: a key ("zoom", "digu", "sharp")
         return True
@@ -266,7 +269,8 @@ def extract_file(path, rel):
         if field and SKIP_FIELDS.match(field):
             continue
         s = c_unescape(text)
-        if s is None or not s.strip() or not_shown(s) or trivial(s):
+        marked = fn in ('_', 'N_')      # marked for translation: a word alone too ("ahead", "listening")
+        if s is None or not s.strip() or (not marked and not_shown(s)) or trivial(s):
             continue
         found.append((s, f'{rel}', line))
     return found
@@ -580,8 +584,8 @@ def cmd_import_tsv(args):
     note = f'# The first texts from the CX8ANM edition of OpenX6X00 (condoruy, Cóndor Tecnológico), {tsv.name}.'
     if note not in header.comments:
         header.comments.append(note)
-    have = {e.msgid for e in entries if e.msgstr}
-    added = 0
+    have = {e.msgid for e in entries if e.msgstr}   # a translation already there stays: only empty entries are filled
+    added = differ = 0
     for raw in tsv.read_text(encoding='utf-8').splitlines():
         if not raw.strip() or raw.startswith('#') or '\t' not in raw:
             continue
@@ -589,13 +593,17 @@ def cmd_import_tsv(args):
         en, tr = en.replace('\\n', '\n'), tr.split('\t')[0].replace('\\n', '\n')
         if en in have or not tr.strip():
             continue
+        if convs(en) != convs(tr):   # the GUI would leave it out, and check would fail on it
+            differ += 1
+            continue
         entries.append(Entry(en, tr))
         have.add(en)
         added += 1
     merged = merge(entries, pot)
     write_po(path, header, merged)
     done = sum(1 for e in merged if e.msgstr and not e.obsolete and e.refs)
-    print(f'{path.relative_to(ROOT)}: {added} taken from {tsv.name}, {done}/{len(pot)} translated, '
+    print(f'{path.relative_to(ROOT)}: {added} taken from {tsv.name} ({differ} left out: other conversions), '
+          f'{done}/{len(pot)} translated, '
           f'{sum(1 for e in merged if e.msgstr and not e.refs and not e.obsolete)} line parts, '
           f'{sum(1 for e in merged if e.obsolete)} obsolete')
 

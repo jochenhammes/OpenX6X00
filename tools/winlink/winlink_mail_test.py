@@ -217,6 +217,8 @@ def run(root):
     rc, st, _ = helper(root, "status")
     check(rc == 0 and st["enabled"] and st["pat"] and st.get("in") == 0 and st.get("out") == 0
           and st["password"] == "none" and st["transport"] == "ardop", f"status, on and empty: {st}")
+    rc, busy, _ = helper(root, "busy")
+    check(rc == 0 and busy == {"busy": False}, f"busy, with no connection: {busy}")
 
     # send: the checks first, then a message into the outbox
     for msg, why in (({"to": "", "subject": "s", "body": "b"}, "To is empty"),
@@ -252,6 +254,15 @@ def run(root):
     check(rc == 0 and len(m3) == 1, f"a subject with a dash beyond Latin-1 goes out as a-b: {lst2}")
     for x in m3:
         helper(root, "delete", "out", x["mid"])
+    # a broken letter (the first byte of an a with an accent and nothing after it): sent with "?" for it, whatever
+    # the locale, not refused as unreadable
+    p = subprocess.run([sys.executable, "-I", HELPER, "send"], input=b'{"to": "N0ONE", "subject": "caf\xc3", '
+                       b'"body": "x"}', capture_output=True, env=dict(root.env(), LC_ALL="C.UTF-8"), timeout=90)
+    rc2, lst2, _ = helper(root, "list", "out")
+    m4 = [x for x in lst2 if x["subject"].startswith("caf")] if rc2 == 0 else []
+    check(p.returncode == 0 and [x["subject"] for x in m4] == ["caf?"], f"a broken letter sent as ?: {p.stdout} {m4}")
+    for x in m4:
+        helper(root, "delete", "out", x["mid"])
     if m2:
         helper(root, "delete", "out", m2[0]["mid"])
     rc, v, _ = helper(root, "view", "out")
@@ -277,6 +288,26 @@ def run(root):
     rc, out, _ = helper(root, "delete", "in", mid)
     rc2, lst, _ = helper(root, "list", "in")
     check(rc == 0 and rc2 == 0 and lst == [], "delete")
+
+    # A message ID with # and $ in it, as a CMS service message had on the bench X6100 ("ON6URE#$XVEA", 19 Nov): it
+    # lists, reads (quoted in Pat's URL) and deletes; a path is still refused
+    cms = "N0CALL#$XVEA"
+    body = b"Your account has no password recovery address.\r\n"
+    head = (f"Mid: {cms}\r\nDate: 2026/10/27 19:11\r\nType: Private\r\nFrom: SERVICE\r\nTo: {CALL}\r\n"
+            f"Subject: Missing Password Recovery Address\r\nMbo: SMTP\r\nBody: {len(body)}\r\n\r\n").encode()
+    with open(os.path.join(root.d, "mnt/winlink/pat/mailbox", CALL, "in", cms + ".b2f"), "wb") as f:
+        f.write(head + body)
+    rc, lst, _ = helper(root, "list", "in")
+    check(rc == 0 and [x["mid"] for x in lst] == [cms], f"list: a CMS message ID with # and $: {lst}")
+    rc, m, _ = helper(root, "read", "in", cms)
+    check(rc == 0 and m.get("subject") == "Missing Password Recovery Address" and "recovery" in m.get("body", ""),
+          f"read: a CMS message ID with # and $: {m}")
+    for bad in ("a/b", ".hidden", "../x", "ABCDEFGHIJKLM", "a b"):
+        rc, out, _ = helper(root, "read", "in", bad)
+        check(rc == 1 and "message ID" in out.get("error", ""), f"read: {bad!r} refused as an ID")
+    rc, out, _ = helper(root, "delete", "in", cms)
+    rc2, lst, _ = helper(root, "list", "in")
+    check(rc == 0 and rc2 == 0 and lst == [], f"delete: a CMS message ID with # and $ ({out})")
 
     # gateways: ARDOP only, the nearest first (JO20ab: N0GWA in JO21 before N0GWB in JN18), by band
     rc, gws, _ = helper(root, "gateways")
@@ -344,7 +375,8 @@ def run(root):
         root.conf(enabled=1, modem=m)
         rc, st, _ = helper(root, "status")
         rc2, gws, _ = helper(root, "gateways")
-        check(rc == 0 and st["transport"] == "varahf" and st["modem_name"] == name and rc2 == 0
+        check(rc == 0 and st["transport"] == "varahf" and st["modem_name"] == name and st["modem_choice"] == m
+              and rc2 == 0
               and [g["call"] for g in gws] == ["N0GWB"] and gws[0]["url"].startswith("varahf:///N0GWB"),
               f"{name}: VARA HF gateways ({gws})")
     root.conf(enabled=1)
@@ -353,6 +385,22 @@ def run(root):
     root.conf(enabled=0)
     rc, st, _ = helper(root, "status")
     check(rc == 0 and not st["enabled"] and not st["pat"] and "in" not in st, f"status, off: {st}")
+    # the app's Modem (#322, #323): the modems on this radio, the one chosen, and whether the supervisor runs it
+    check(st["modems"] == [] and st["modem_choice"] == "ardop" and st["modem_state"] == "off", f"no modem here: {st}")
+    os.makedirs(os.path.join(root.d, "usr/bin"), exist_ok=True)
+    for prog in ("ardopcf", "xara"):
+        with open(os.path.join(root.d, "usr/bin", prog), "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(os.path.join(root.d, "usr/bin", prog), 0o755)
+    root.conf(enabled=0, modem="xara")
+    with open(os.path.join(root.d, "run/winlink/status"), "w") as f:
+        f.write("state=running\ntext=Running as N0AAA\npat=running\nardop=off\nmercury=off\nxara=running\n"
+                "modem=ready\n")
+    rc, st, _ = helper(root, "status")
+    check(rc == 0 and st["modems"] == [{"id": "ardop", "name": "ARDOP"}, {"id": "xara", "name": "XARA"}]
+          and st["modem_choice"] == "xara" and st["modem_state"] == "running" and st["modem"] == "ready",
+          f"the modems here, XARA chosen and running: {st}")
+    os.remove(os.path.join(root.d, "run/winlink/status"))
     root.conf(enabled=1)
 
 

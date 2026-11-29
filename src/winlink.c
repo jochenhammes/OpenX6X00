@@ -28,6 +28,13 @@
  *  the modem keys before the last one is out goes out in the same key, unless Pat asked a QSY
  *  meanwhile: then it is a key of its own, after the QSY.
  *
+ *  P2P listening (#357) only while APP > Mail is open with Listen on, its operator at the radio: the app calls
+ *  winlink_listen_start() and then winlink_listen_keep() each second, which writes WINLINK_LISTEN_FILE, stamped
+ *  with the time since boot; our Pat (tools/pat, 0011) listens only on the transport that file names while it
+ *  is fresh (3 s). The file goes when Listen goes off, the app is closed, the radio leaves the frequency, the
+ *  screen goes dark, and as the GUI starts. A key while listening goes out only on that frequency, and one the
+ *  modem makes for a call it took as listening ended is not taken (listen_refused).
+ *
  *  The rigctld server, for Pat's hamlib rig on 127.0.0.1:WINLINK_RIG_PORT: one command a line
  *  (CR LF or LF), at most one line back. \get_freq (f), \set_freq (F: tunes as TCI does and sets
  *  USB-D unless the mode is USB or USB-D), \get_ptt (t), \set_ptt (T: answered only, the modem keys
@@ -96,8 +103,11 @@
 #define RIG_CLIENTS     4
 #define RIG_LINE        256
 #define TUNE_WAIT_MS    700             /* \set_freq waits this long for the LVGL thread (Pat reads for 1 s) */
+#define MODE_WAIT_MS    500             /* a key waits this long for the LVGL thread's USB-D (key_mode) */
 #define PENDING_MS      (30 * 1000)     /* a QSY asked on the air is done at the end of it, if within this */
 #define REF_MS          (60 * 1000)     /* Pat's tune or the modem's key this recent: a connection under way */
+#define PRESET_QSY_MS   4000            /* no first press of APP > Mail's Connect this soon after a tune of Pat's */
+#define LISTEN_END_MS   10000           /* after P2P listening ended, keys of no session are refused until this quiet */
 
 typedef struct {
     uint8_t  type;
@@ -154,7 +164,8 @@ static struct {
 /* The worker's, kept from one connection to the next */
 static uint64_t unkey_ms;           /* our last transmission ended */
 static int32_t  unkey_hz;           /* where it went out */
-static atomic_ullong swr_trip_ms;   /* the SWR protection stopped one, 0 never (the radio file reads it) */
+static atomic_ullong swr_trip_ms;   /* the SWR protection stopped one, 0 never or released (the radio file reads it) */
+static atomic_uint   swr_hold_seq;  /* each hold begun: APP > Mail shows each one once (winlink_swr_hold) */
 static atomic_int    swr_trip_hz;   /* where that one went out: the hold is there (swr_hold_covers) */
 static unsigned key_trips;          /* radio_swr_trips() when our last key began */
 static atomic_bool keying;          /* the worker transmits: on_air() may not show it yet, or no more */
@@ -172,6 +183,12 @@ static atomic_int    missed_hz;     /* a QSY Pat was told was done and that coul
  * from then on is kept for later (keying), so never both at once */
 static atomic_int    ref_hz;
 static atomic_ullong ref_ms;
+static atomic_ullong pat_tune_ms;   /* Pat's last \set_freq, made or kept for later; 0 none (winlink_preset) */
+/* APP > Mail's P2P listening (#357): set on the LVGL thread, read by the worker */
+static atomic_int    listen_hz;     /* the radio listens for P2P calls there; 0 not */
+static atomic_ullong listen_start_ms;   /* when the last listening began */
+static atomic_ullong listen_end_ms; /* when it ended, or a key was refused since (listen_refused); 0 never */
+static const char *listen_refused(int32_t rx, uint64_t now);
 
 static uint64_t now_ms(void) {
     struct timespec ts;
@@ -567,6 +584,46 @@ bool winlink_busy(void) {
     return atomic_load(&keying) || (atomic_load(&ref_hz) && at && now_ms() - at < REF_MS);
 }
 
+static atomic_uint mode_done;   /* the last key_mode() request mode_cb went through */
+
+/* LVGL thread: USB-D for the modem's key, as Pat's QSY sets it (tune_cb), unless an app has the mode locked */
+static void mode_cb(void *arg) {
+    unsigned id   = *(unsigned *)arg;
+    int32_t  mode = cparam_i_get(cfg_cur_mode);
+
+    if (mode != radio_mode_usb && mode != radio_mode_usb_dig && !main_screen_mode_locked()) {
+        cparam_i_set(cfg_cur_mode, radio_mode_usb_dig);
+        LV_LOG_USER("winlink: %s to USB-D for the modem's key", channels_mode_name(mode));
+    }
+    atomic_store(&mode_done, id);
+}
+
+/* Why the key would not go out in a mode the modem's audio goes out in; NULL: USB or USB-D, as it was or as set now.
+ * Only Pat's QSY set USB-D: a connection with no frequency in it (a call typed in, a gateway without one) keyed in
+ * the dial's mode, in CW 0.0 to 0.4 W at full ALC on the bench X6100, in AM or FM not what the gateway listens for.
+ * The worker, keying set */
+static const char *key_mode(void) {
+    static char     why[64];
+    static unsigned last;
+    int32_t         mode = cparam_i_get(cfg_cur_mode);
+
+    if (mode == radio_mode_usb || mode == radio_mode_usb_dig)
+        return NULL;
+    if (!++last)
+        last = 1;
+    unsigned id = last;
+
+    if (scheduler_put(mode_cb, &id, sizeof(id)))
+        for (int ms = 0; atomic_load(&mode_done) != id && ms < MODE_WAIT_MS; ms += 5)
+            usleep(5000);
+    mode = cparam_i_get(cfg_cur_mode);
+    if (mode == radio_mode_usb || mode == radio_mode_usb_dig)
+        return NULL;
+    snprintf(why, sizeof(why), "the radio is in %s, not USB-D%s", channels_mode_name(mode),
+             main_screen_mode_locked() ? " (an app holds the mode)" : "");
+    return why;
+}
+
 /* Why the modem's key would not go out where the radio listens, on the connection's frequency; NULL: it would, on
  * ses.key_hz. Winlink is simplex, the gateway answers on the frequency it is called on. The key goes out on
  * radio_tx_freq() (tx_player), in split the other VFO or the shifted one, and the X6100's base adds the XIT
@@ -576,7 +633,8 @@ bool winlink_busy(void) {
  * The connection's frequency: Pat's last tune (made, or not made: missed_hz), or where the modem keyed, while either
  * is less than REF_MS old; the dial once it is older, so a connection made without a QSY keys where the radio
  * listens. A dial turned, or the other VFO chosen, during a connection keys no more there. Last, where the radio may
- * not transmit (#121), and the base sending no data (#152): the page says why, not only the radio's own note */
+ * not transmit (#121), and the base sending no data (#152): the page says why, not only the radio's own note.
+ * First of all APP > Mail's P2P listening (#357): a call answered only where it listens, and none as it ends */
 static const char *tx_off_freq(void) {
     static char why[96];    /* the worker's */
     char        a[16], b[16];
@@ -598,6 +656,8 @@ static const char *tx_off_freq(void) {
         atomic_compare_exchange_strong(&missed_hz, &missed, 0);    /* there after all */
     }
     now = now_ms();
+    if ((no = listen_refused(rx, now)))
+        return no;      /* before the connection's frequency: a key refused here begins no connection */
     ref = atomic_load(&ref_hz);
     if (!ref || now - atomic_load(&ref_ms) >= REF_MS)
         ref = rx;
@@ -627,6 +687,8 @@ static const char *tx_off_freq(void) {
     }
     if (radio_no_data())
         return "no data from the base";
+    if ((no = key_mode()))
+        return no;
     ses.key_hz = rx;
     return NULL;
 }
@@ -668,11 +730,12 @@ static void *tx_thread(void *arg) {
             continue;
         }
         pthread_mutex_unlock(&ses.lock);
-        const char *no = tx_refused();
+        const char *no   = tx_refused();
+        bool        held = false;
 
         if (!no) {
             atomic_store(&keying, true);    /* a QSY Pat asks from now on waits for the end of this key */
-            if ((no = tx_off_freq()) || (no = swr_held(ses.key_hz)))
+            if ((no = tx_off_freq()) || (held = (no = swr_held(ses.key_hz)) != NULL))
                 atomic_store(&keying, false);
         }
         pthread_mutex_lock(&ses.lock);
@@ -684,7 +747,18 @@ static void *tx_thread(void *arg) {
             pthread_mutex_unlock(&ses.lock);
             LV_LOG_WARN("winlink: not keyed, %s", no);
             said_refused(no);
-            if (now_ms() - said > 3000) {   /* once, not for every retry */
+            if (held) {
+                /* The modem tries again every few seconds for as long as the call lasts: the hold is said once
+                 * for each of its minutes left, the words changing, not every 3 s. APP > Mail shows it and can
+                 * release it (winlink_swr_hold_release) */
+                static char said_hold[128];
+
+                if (strcmp(said_hold, no)) {
+                    snprintf(said_hold, sizeof(said_hold), "%s", no);
+                    said = now_ms();
+                    msg_schedule_text_fmt("Winlink: no TX, %s", no);
+                }
+            } else if (now_ms() - said > 3000) {   /* once, not for every retry */
                 said = now_ms();
                 msg_schedule_text_fmt("Winlink: no TX, %s", no);
             }
@@ -1037,6 +1111,7 @@ static int rig_tune(double hz) {
     }
     pthread_mutex_lock(&tune_lock);     /* kept or made with no tune of the worker's in between */
     atomic_store(&missed_hz, 0);    /* Pat's QSY before this one is not where Pat waits any more */
+    atomic_store(&pat_tune_ms, now_ms());
     if (on_air() || atomic_load(&keying)) {
         atomic_store(&pending_ms, now_ms());
         atomic_store(&pending_hz, f);
@@ -1052,6 +1127,121 @@ static int rig_tune(double hz) {
     }
     pthread_mutex_unlock(&tune_lock);
     return ret;
+}
+
+/* ---- APP > Mail's Connect: on the gateway's frequency before the call (#322) -------- */
+
+/* The first press of Connect puts the radio on the gateway's dial frequency and transmits nothing, so the antenna
+ * tuner can be run there; the second one calls. Pat then finds the radio there already, and its tune back after the
+ * session leaves it there: winlink_preset_back() brings it to where it was before the first press, as Pat's tune back
+ * does for a connection from the web mailbox. Neither is a tune of Pat's: no connection is under way for it
+ * (winlink_busy), so TUNE goes. All on the LVGL thread */
+static int32_t     preset_hz;       /* where winlink_preset() put the radio; 0 none */
+static int32_t     preset_from_hz;  /* where the radio was before */
+static uint64_t    preset_ms;       /* when it was put there */
+static atomic_bool preset_waits;    /* a way back asked on the air: made once it is over (preset_back_thread) */
+
+bool winlink_preset(int32_t hz, char *why, size_t n) {
+    int32_t now = cparam_i_get(cfg_fg_freq), mode;
+    uint64_t pat = atomic_load(&pat_tune_ms);
+
+    if (tune_refused(hz, why, n))
+        return false;
+    /* Never under a connection, also one from the web mailbox. The app asks Pat first (x6100-winlink-mail busy), but
+     * Pat says "dialing" only once its QSY and the 3 s it waits after it are over (app/connect.go, v1.0.1): a tune
+     * of Pat's this recent is a connection that begins, or one that just ended. And a key of the modem's is one */
+    if (atomic_load(&keying) || (pat && now_ms() - pat < PRESET_QSY_MS)) {
+        snprintf(why, n, "Pat just tuned the radio for a connection, try again in a moment");
+        return false;
+    }
+    /* A second gateway tried from the first one's frequency: the way back is still to where the radio was. The dial
+     * turned since: from there */
+    if (!preset_hz || now != preset_hz)
+        preset_from_hz = now;
+    backlight_tick();
+    if (hz != now)
+        main_screen_set_freq((uint64_t)hz);
+    if (cparam_i_get(cfg_fg_freq) != hz) {
+        snprintf(why, n, "the radio did not tune there");
+        return false;
+    }
+    mode = cparam_i_get(cfg_cur_mode);      /* as Pat's QSY (tune_cb): what the tuner is run in is what is sent in */
+    if (mode != radio_mode_usb && mode != radio_mode_usb_dig && !main_screen_mode_locked())
+        cparam_i_set(cfg_cur_mode, radio_mode_usb_dig);
+    preset_hz = hz;
+    preset_ms = now_ms();
+    LV_LOG_USER("winlink: on %d Hz for a gateway, from %d Hz, nothing sent", (int)hz, (int)preset_from_hz);
+    return true;
+}
+
+bool winlink_preset_at(int32_t hz) {
+    return hz && preset_hz == hz && cparam_i_get(cfg_fg_freq) == hz;
+}
+
+/* The way back, now that the radio is off the air (or was not heard of for PENDING_MS: then it stays) */
+static void preset_back_cb(void *arg) {
+    int32_t hz = *(int32_t *)arg, back = preset_from_hz;
+    char    why[64];
+
+    atomic_store(&preset_waits, false);
+    /* the dial turned meanwhile, or a new first press: the radio is where the operator wants it */
+    if (preset_hz != hz || cparam_i_get(cfg_fg_freq) != hz)
+        return;
+    preset_hz = 0;
+    if (tune_refused(back, why, sizeof(why))) {
+        LV_LOG_WARN("winlink: not back to %d Hz after the gateway's %d Hz, %s", (int)back, (int)hz, why);
+        return;
+    }
+    main_screen_set_freq((uint64_t)back);
+}
+
+static void *preset_back_thread(void *arg) {
+    int32_t hz = (int32_t)(intptr_t)arg;
+
+    for (int ms = 0; (on_air() || atomic_load(&keying)) && ms < PENDING_MS; ms += 100)
+        usleep(100000);
+    if (on_air() || atomic_load(&keying) || !scheduler_put(preset_back_cb, &hz, sizeof(hz)))
+        atomic_store(&preset_waits, false);
+    return NULL;
+}
+
+void winlink_preset_back(bool after_call) {
+    int32_t hz = preset_hz;
+
+    if (!hz || atomic_load(&preset_waits))
+        return;
+    if (cparam_i_get(cfg_fg_freq) != hz || preset_from_hz == hz) {
+        preset_hz = 0;      /* the dial was turned since, or the radio was there from the start: it stays */
+        return;
+    }
+    /* No call from the app, but Pat tuned there after the first press: a connection from the web mailbox, on the
+     * frequency the radio was put on for it. The radio is that connection's, and Pat's tune back leaves it there */
+    if (!after_call && atomic_load(&ref_hz) == hz && atomic_load(&ref_ms) >= preset_ms &&
+        now_ms() - atomic_load(&ref_ms) < REF_MS) {
+        preset_hz = 0;
+        return;
+    }
+    if (on_air() || atomic_load(&keying)) {
+        /* the modem's last frame after the session (ardopcf's ID): once it is out, as Pat's own tune back waits */
+        pthread_t      th;
+        pthread_attr_t attr;
+
+        atomic_store(&preset_waits, true);
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&th, &attr, preset_back_thread, (void *)(intptr_t)hz) != 0)
+            atomic_store(&preset_waits, false);
+        pthread_attr_destroy(&attr);
+        return;
+    }
+    preset_back_cb(&hz);
+}
+
+void winlink_preset_stay(void) {
+    if (!preset_hz || atomic_load(&preset_waits))
+        return;
+    LV_LOG_USER("winlink: the radio stays on the gateway's %d Hz", (int)preset_hz);
+    preset_hz = 0;
 }
 
 /* The answer to one line into reply, "" for none. False: the client says goodbye */
@@ -1314,6 +1504,7 @@ static void swr_hold_begin(void) {
     key_trips = radio_swr_trips();      /* counted once */
     atomic_store(&swr_trip_hz, unkey_hz);   /* before the time: whoever reads the new time reads where too */
     atomic_store(&swr_trip_ms, unkey_ms);
+    atomic_fetch_add(&swr_hold_seq, 1);
     swr_hold_where(where, sizeof(where), unkey_hz);
     LV_LOG_WARN("winlink: SWR trip on %d Hz, no TX %s for %d minutes", (int)unkey_hz, where, SWR_HOLD_MS / 60000);
     msg_schedule_text_fmt("Winlink: no TX %s for %d minutes, check the antenna", where, SWR_HOLD_MS / 60000);
@@ -1331,6 +1522,31 @@ static const char *swr_held(int32_t hz) {
     snprintf(why, sizeof(why), "high SWR %s, the hold ends in %d min", swr_hold_where(where, sizeof(where), trip),
              (left + 59) / 60);
     return why;
+}
+
+int winlink_swr_hold(char *where, size_t n, unsigned *seq) {
+    int left = swr_hold_left_s();       /* before the place, as swr_held reads them */
+
+    if (seq)
+        *seq = atomic_load(&swr_hold_seq);
+    if (where && n)
+        swr_hold_where(where, n, atomic_load(&swr_trip_hz));
+    return left;
+}
+
+bool winlink_swr_hold_covers(int32_t hz) {
+    return swr_hold_left_s() && swr_hold_covers(atomic_load(&swr_trip_hz), hz);
+}
+
+void winlink_swr_hold_release(void) {
+    char where[32];
+
+    if (!swr_hold_left_s())
+        return;
+    swr_hold_where(where, sizeof(where), atomic_load(&swr_trip_hz));
+    atomic_store(&swr_trip_ms, 0);     /* the radio file says swr_hold=0 from its next second on */
+    LV_LOG_USER("winlink: the SWR hold %s released by the operator", where);
+    msg_schedule_text_fmt("Winlink: TX %s again; the SWR protection still stops a transmission with a high SWR", where);
 }
 
 /* The file's lines into buf */
@@ -1377,20 +1593,28 @@ static void radio_file_body(char *buf, size_t size, bool modem) {
     pthread_mutex_unlock(&said_lock);
 }
 
-static bool radio_file_write(const char *body) {
-    char dir[sizeof(WINLINK_RADIO_FILE)], tmp[sizeof(WINLINK_RADIO_FILE) + 8];
+/* body into path whole: its readers never see half of it */
+static bool file_write(const char *path, const char *body) {
+    char  dir[256], tmp[264];
+    char *slash;
     FILE *f;
 
-    snprintf(dir, sizeof(dir), "%s", WINLINK_RADIO_FILE);
-    *strrchr(dir, '/') = 0;
-    mkdir(dir, 0755);   /* x6100-winlink makes it too */
-    snprintf(tmp, sizeof(tmp), "%s.tmp", WINLINK_RADIO_FILE);
+    snprintf(dir, sizeof(dir), "%s", path);
+    if ((slash = strrchr(dir, '/'))) {
+        *slash = 0;
+        mkdir(dir, 0755);   /* x6100-winlink makes it too */
+    }
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     if (!(f = fopen(tmp, "w")))
         return false;
     fputs(body, f);
     if (fclose(f) != 0)
         return false;
-    return rename(tmp, WINLINK_RADIO_FILE) == 0;
+    return rename(tmp, path) == 0;
+}
+
+static bool radio_file_write(const char *body) {
+    return file_write(WINLINK_RADIO_FILE, body);
 }
 
 static void *radio_file_thread(void *arg) {
@@ -1415,6 +1639,172 @@ static void *radio_file_thread(void *arg) {
     return NULL;
 }
 
+/* ---- APP > Mail's Listen: P2P calls answered while the app is open (#357) ------------- */
+
+/* The radio may transmit for a P2P call only with someone at it: Pat answers calls only while APP > Mail is open with
+ * Listen on (the owner's rule). The app calls winlink_listen_start() on Listen, then winlink_listen_keep() each
+ * second from its timer, and winlink_listen_stop() when Listen goes off or the app closes. Each keep writes the
+ * listen file with the time since boot (the wall clock may jump as the radio sets its clock); our Pat reads it twice
+ * a second and listens while it is less than 3 s old (tools/pat, 0011). A GUI that hangs or is gone stamps it no
+ * more, and Pat stops listening on its own. Everything here on the LVGL thread, the worker reading listen_hz */
+static char    listen_transport[8];     /* ardop or varahf, Pat's names */
+static char    listen_call[16];
+
+static uint64_t boot_ms(void) {
+    struct timespec ts;
+
+    clock_gettime(CLOCK_BOOTTIME, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static bool listen_file_write(void) {
+    char body[128];
+
+    snprintf(body, sizeof(body), "transport=%s\nhz=%d\ncall=%s\nup_ms=%llu\n", listen_transport,
+             (int)atomic_load(&listen_hz), listen_call, (unsigned long long)boot_ms());
+    return file_write(WINLINK_LISTEN_FILE, body);
+}
+
+/* Why a call could not be answered on the dial, rx, into why; false: it could. What tx_off_freq and the SWR hold
+ * would refuse the answer for, on the radio's settings now, and what holds the radio */
+static bool listen_issue(int32_t rx, char *why, size_t n) {
+    int32_t xit  = param_i_get(cfg_xit);
+    int     hold = swr_hold_left_s();
+    int32_t trip = atomic_load(&swr_trip_hz);
+
+    if (app_holds_radio(why, n))
+        return true;
+    simplex_issue(why, n, rx, radio_tx_freq() + xit, xit, param_i_get(cfg_rit), param_i_get(cfg_band_tx_shift),
+                  radio_no_data());
+    if (why[0])
+        return true;
+    if (hold && swr_hold_covers(trip, rx)) {
+        char where[32];
+
+        snprintf(why, n, "high SWR %s, the hold ends in %d min", swr_hold_where(where, sizeof(where), trip),
+                 (hold + 59) / 60);
+        return true;
+    }
+    if (backlight_is_dark()) {
+        snprintf(why, n, "the screen is dark");
+        return true;
+    }
+    return false;
+}
+
+bool winlink_listen_start(const char *transport, const char *call, char *why, size_t n) {
+    int32_t  rx   = cparam_i_get(cfg_fg_freq);
+    int32_t  mode = cparam_i_get(cfg_cur_mode);
+    uint64_t pat  = atomic_load(&pat_tune_ms);
+
+    why[0] = 0;
+    if (!transport || (strcmp(transport, "ardop") && strcmp(transport, "varahf"))) {
+        snprintf(why, n, "no modem Pat listens with");
+        return false;
+    }
+    if (on_air() || atomic_load(&keying)) {
+        snprintf(why, n, "the radio is on the air");
+        return false;
+    }
+    if (pat && now_ms() - pat < PRESET_QSY_MS) {
+        snprintf(why, n, "Pat just tuned the radio for a connection, try again in a moment");
+        return false;
+    }
+    if (listen_issue(rx, why, n))
+        return false;
+    /* USB-D as for a connection (Pat's QSY, tune_cb): what the modem's answer goes out in */
+    if (mode != radio_mode_usb && mode != radio_mode_usb_dig) {
+        if (main_screen_mode_locked()) {
+            snprintf(why, n, "the radio is in %s and an app holds the mode", channels_mode_name(mode));
+            return false;
+        }
+        cparam_i_set(cfg_cur_mode, radio_mode_usb_dig);
+        LV_LOG_USER("winlink: %s to USB-D for listening", channels_mode_name(mode));
+    }
+    snprintf(listen_transport, sizeof(listen_transport), "%s", transport);
+    snprintf(listen_call, sizeof(listen_call), "%s", call ? call : "");
+    atomic_store(&listen_start_ms, now_ms());
+    atomic_store(&listen_end_ms, 0);
+    atomic_store(&ref_hz, 0);   /* the last connection's frequency is no more the one a key goes out on */
+    atomic_store(&listen_hz, rx);
+    if (!listen_file_write()) {
+        snprintf(why, n, "%s could not be written", WINLINK_LISTEN_FILE);
+        winlink_listen_stop();
+        return false;
+    }
+    LV_LOG_USER("winlink: listening for P2P calls to %s on %d Hz through %s", listen_call, (int)rx, transport);
+    return true;
+}
+
+bool winlink_listen_keep(char *why, size_t n) {
+    int32_t  hz   = atomic_load(&listen_hz);
+    int32_t  rx   = cparam_i_get(cfg_fg_freq);
+    int32_t  mode = cparam_i_get(cfg_cur_mode);
+    char     a[16];
+
+    why[0] = 0;
+    if (!hz) {
+        snprintf(why, n, "listening is off");
+        return false;
+    }
+    if (rx != hz) {
+        /* Pat's QSY for a connection from the web mailbox, or the dial turned */
+        if (atomic_load(&pat_tune_ms) > atomic_load(&listen_start_ms))
+            snprintf(why, n, "Pat tuned the radio for a connection");
+        else
+            snprintf(why, n, "the radio left %s MHz", mhz(a, sizeof(a), hz));
+    } else if (mode != radio_mode_usb && mode != radio_mode_usb_dig) {
+        snprintf(why, n, "the radio is in %s, not USB-D", channels_mode_name(mode));
+    } else if (!listen_issue(rx, why, n) && !listen_file_write()) {
+        snprintf(why, n, "%s could not be written", WINLINK_LISTEN_FILE);
+    }
+    if (!why[0])
+        return true;
+    LV_LOG_WARN("winlink: P2P listening stopped, %s", why);
+    winlink_listen_stop();
+    return false;
+}
+
+void winlink_listen_stop(void) {
+    if (!atomic_load(&listen_hz))
+        return;
+    unlink(WINLINK_LISTEN_FILE);
+    atomic_store(&listen_end_ms, now_ms());
+    atomic_store(&listen_hz, 0);
+    LV_LOG_USER("winlink: P2P listening off");
+}
+
+int32_t winlink_listen_hz(void) {
+    return atomic_load(&listen_hz);
+}
+
+/* Why the modem's key is not taken for P2P listening; NULL: it is. While listening a call is answered only on the
+ * frequency listened on: a key elsewhere is for a connection of Pat's (it tuned the radio since listening began), or
+ * the dial turned a moment before the app's next look. Once listening ended Pat tells the modem within a second, and
+ * a call the modem took meanwhile is not answered: a key then is refused, unless a session was under way (our key
+ * since listening began, less than REF_MS ago) or Pat tuned since, until the modem has been quiet for LISTEN_END_MS.
+ * Each key refused begins that wait again: the modem goes on answering the call until the caller gives up. The
+ * worker, in tx_off_freq */
+static const char *listen_refused(int32_t rx, uint64_t now) {
+    static char why[80];    /* the worker's */
+    char        a[16];
+    int32_t     hz    = atomic_load(&listen_hz);
+    uint64_t    pat   = atomic_load(&pat_tune_ms);
+    uint64_t    begun = atomic_load(&listen_start_ms);
+    uint64_t    end   = atomic_load(&listen_end_ms);
+
+    if (hz) {
+        if (rx == hz || pat > begun)
+            return NULL;
+        snprintf(why, sizeof(why), "the radio left the listening frequency %s MHz", mhz(a, sizeof(a), hz));
+        return why;
+    }
+    if (!end || now - end >= LISTEN_END_MS || pat > end || (unkey_ms >= begun && now - unkey_ms < REF_MS))
+        return NULL;
+    atomic_store(&listen_end_ms, now);
+    return "P2P listening was just turned off";
+}
+
 /* ---- Public ------------------------------------------------------------------------- */
 
 void winlink_init(void) {
@@ -1429,6 +1819,8 @@ void winlink_init(void) {
 
     for (int i = 0; i < RIG_CLIENTS; i++)
         rig_clients[i].fd = -1;
+    /* Left by a GUI before this one: nothing listens until APP > Mail's Listen is pressed again */
+    unlink(WINLINK_LISTEN_FILE);
 
     if (pthread_create(&th, NULL, ardop_thread, NULL) == 0)
         pthread_detach(th);

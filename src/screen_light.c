@@ -19,7 +19,9 @@
  * remote viewer (remote_server.c) is looking at the screen or it is recorded (screen_rec.c). */
 
 #include "screen_light.h"
+#include "board.h"
 #include "cfg/cfg_api.h"
+#include "panel_stripes.h"
 #include "screen_idle.h"
 #include "screen_rec.h"
 #include "screen_saver.h"
@@ -29,6 +31,7 @@
 #include "util.h"
 
 #include "radio.h"
+#include "voice.h"
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,10 +52,10 @@ static uint64_t       knob_woke_ms;         /* a knob ended the screensaver then
 static bool           knob_woke;
 static bool           at_level;             /* the light put at its level by light_again(), not dimmed since */
 
-/* The driver counts the other way: 10 - level */
+/* The driver's scale (board.h): on the X6100 and the X6200 it counts the other way, 10 - level */
 static void write_level(int16_t level) {
     char text[8];
-    int  n = snprintf(text, sizeof(text), "%i\n", 10 - level);
+    int  n = snprintf(text, sizeof(text), "%i\n", BOARD_BACKLIGHT_INVERTED ? 10 - level : level);
 
     if (level_fd > 0 && write(level_fd, text, n) < 0) {
         LV_LOG_WARN("Backlight level not set");
@@ -117,6 +120,7 @@ static void panel_dark(void) {
 
 static void panel_lit(void) {
     write_power(true);
+    panel_stripes_again();      /* the display engine may have been reset meanwhile */
     write_level(params.brightness_normal);
     shown = params.brightness_normal;
     keys_light(params.brightness_buttons != BUTTONS_DARK);
@@ -251,6 +255,11 @@ bool backlight_saver_tick() {
 bool backlight_knob_tick() {
     uint64_t now = get_time();
 
+    if (voice_is_on()) {
+        backlight_saver_tick();     /* the screen wakes, and the turn acts as well */
+        knob_woke = false;
+        return false;
+    }
     if (backlight_saver_tick()) {
         knob_woke    = true;
         knob_woke_ms = now;

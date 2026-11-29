@@ -147,12 +147,21 @@ grep -q "select BR2_PACKAGE_AVAHI_DAEMON" $GUI_CONFIG_IN || sed -i "s/^\tselect 
 grep -q "avahi" $GUI_MK || sed -i "/^${GUI_VAR}_DEPENDENCIES/s/$/ avahi/" $GUI_MK
 grep -q "libdrm" $GUI_MK || sed -i "/^${GUI_VAR}_DEPENDENCIES/s/$/ libdrm/" $GUI_MK
 
-echo "== No RHVoice: PulseAudio selected by the GUI itself"
+echo "== Speech: RHVoice with its four free English voices, not a dependency of the GUI"
+# The GUI does not link RHVoice: src/speech_engine.c opens libRHVoice.so.5 when speech is first asked for, so the GUI
+# package depends on PulseAudio only and the same binary runs on a card image from before speech. The package itself
+# stays in the image for Settings > Voice (off by default): the library and its core (LGPL-2.1-or-later), English,
+# and the voices SLT, Alan, BDL and CLB, which doc/en/License.md of RHVoice lists without a restriction. Evgeniy and
+# Lyubov are CC BY-NC-ND 4.0 (no use in a product without their owner's permission): never selected here
 sed -i "/^${GUI_VAR}_DEPENDENCIES/s/\brhvoice\b/pulseaudio/" $GUI_MK
 sed -i "s/select BR2_PACKAGE_RHVOICE$/select BR2_PACKAGE_PULSEAUDIO/" $GUI_CONFIG_IN
 sed -i "/^BR2_PACKAGE_RHVOICE/d" $DEFCONFIG
+for o in RHVOICE RHVOICE_ENGLISH RHVOICE_SLT RHVOICE_ALAN RHVOICE_BDL RHVOICE_CLB; do
+    echo "BR2_PACKAGE_${o}=y" >> $DEFCONFIG
+done
 grep "^${GUI_VAR}_DEPENDENCIES" $GUI_MK
-! grep -in "rhvoice" $GUI_MK $GUI_CONFIG_IN $DEFCONFIG
+! grep -in "rhvoice" $GUI_MK $GUI_CONFIG_IN
+! grep -n "RHVOICE_ENGENIY_EN\|RHVOICE_LYUBOV" $DEFCONFIG
 
 echo "== System cleanup: no PCI firmware, PulseAudio at 44.1 kHz, one Bluetooth setup"
 for o in BROADCOM_TIGON3 BNX2X CXGB4_T4 CXGB4_T5 INTEL_E100 INTEL_ICE MICROCHIP_VSC85XX_PHY QLOGIC_4X RTL_8169; do
@@ -204,7 +213,9 @@ if [ $MODEL = x6200 ]; then
     # module-bluez5-device with no path= in the X6200 tree's system.pa: upstream dropped it for the X6100 (ef0d395);
     # the headphones come through module-bluetooth-discover
     sed -i '/^load-module module-bluez5-device$/d' $BOARD/rootfs-overlay/etc/pulse/system.pa
-    # rtw88 (the RTL8723DU WiFi driver, pinned at 461b696): the upstream TX report timeout fixes (buildroot/x6200/rtw88)
+    # rtw88 (the RTL8723DU WiFi driver, pinned at 461b696): the upstream TX report timeout fixes, and the notch for the
+    # X6200's own spurs in channel 11 (host_spur_khz, set in rootfs/etc/modprobe.d/x6200-wifi-spur.conf)
+    # (buildroot/x6200/rtw88, README.md there)
     cp $GUI/buildroot/x6200/rtw88/*.patch $EXT/package/rtw88/
     sed -i "s/BR2_EXTERNAL_X6100_PATH/BR2_EXTERNAL_X6200_PATH/" $BOARD/device_table.txt 2>/dev/null || true
 fi
@@ -297,15 +308,11 @@ echo "== XARA, the VARA-compatible Winlink modem (tools/xara/build.sh): one ARMv
 # toolchain (glibc 2.36, the GUI's), which a tree built for the first time makes here, the first step of its build
 XARA_CC=$BR/build/host/bin/arm-buildroot-linux-gnueabihf-gcc
 (cd $BR/build && make toolchain)
-# A test build goes on without XARA when its source can't be fetched (x0rro/xara took v0.1.3, its tag and its
-# commit down in November 2026): the image then has no /usr/bin/xara, and x6100-winlink says so if XARA is chosen
+XARA_BIN=$(CC=$XARA_CC bash $GUI/tools/xara/build.sh)
+[ -x "$XARA_BIN" ]
 sed -i "/_CONF_OPTS += -DXARA_BINARY=/d" $GUI_MK
-if XARA_BIN=$(CC=$XARA_CC bash $GUI/tools/xara/build.sh) && [ -x "$XARA_BIN" ]; then
-    sed -i "s|^\$(eval \$(cmake-package))|${GUI_VAR}_CONF_OPTS += -DXARA_BINARY=$XARA_BIN\n&|" $GUI_MK
-    grep -q "^${GUI_VAR}_CONF_OPTS += -DXARA_BINARY=$XARA_BIN" $GUI_MK
-else
-    echo "::warning::XARA not built (its source could not be fetched): the image has no XARA modem"
-fi
+sed -i "s|^\$(eval \$(cmake-package))|${GUI_VAR}_CONF_OPTS += -DXARA_BINARY=$XARA_BIN\n&|" $GUI_MK
+grep -q "^${GUI_VAR}_CONF_OPTS += -DXARA_BINARY=$XARA_BIN" $GUI_MK
 
 echo "== RADE, the RADE app's modem (tools/rade/build.sh): static libraries for the GUI, built with the same gcc"
 # rade_c (RADE V1) and the Opus fork with FARGAN, pinned and checked, kept in $HOME/.cache/openx6x00/rade; the GUI's
@@ -380,12 +387,17 @@ make lame mpg123
 make libsndfile-dirclean
 # A package patched after an earlier build here is built again: buildroot applies patches at extraction only
 if [ $MODEL = x6200 ] && ls -d $BR/build/build/rtw88-*/ > /dev/null 2>&1 \
-        && ! grep -qs "0001-wifi-rtw88-TX-report" $BR/build/build/rtw88-*/.applied_patches_list; then
+        && ! grep -qs "0002-wifi-rtw88-8723d-notch" $BR/build/build/rtw88-*/.applied_patches_list; then
     make rtw88-dirclean
 fi
 if [ $MODEL = x6100 ] && ls -d $BR/build/build/rtl8723bu-wifi-*/ > /dev/null 2>&1 \
         && ! grep -qs "0005-ht-capabilities-element" $BR/build/build/rtl8723bu-wifi-*/.applied_patches_list; then
     make rtl8723bu-wifi-dirclean
+fi
+# ft8_lib with our patch (buildroot/br2_external/package/ft8lib: hashtable_init clears the whole table)
+if ls -d $BR/build/build/ft8lib-*/ > /dev/null 2>&1 \
+        && ! grep -qs "0001-hashtable-init-clear-the-whole-table" $BR/build/build/ft8lib-*/.applied_patches_list; then
+    make ft8lib-dirclean
 fi
 # ffmpeg configured with another list of parts than the one in the defconfig now (ffmpeg's own config.h says what
 # it was built with): buildroot builds a package once and never looks at its options again
@@ -465,13 +477,25 @@ for d in $BR/build/build/$GUI_PKG-*/; do touch "$d/.openx6x00"; done
 # its own: python3 (the ssl module) and openssl (the command) are reconfigured when missing
 ls $BR/build/target/usr/lib/python3.11/lib-dynload/_ssl*.so > /dev/null 2>&1 || make python3-reconfigure
 [ -x $BR/build/target/usr/bin/openssl ] || make libopenssl-reconfigure
+# and RHVoice is installed again when the tree has not the four voices of the speech (a tree built before it)
+for v in slt alan bdl clb; do
+    [ -d $BR/build/target/usr/share/RHVoice/voices/$v ] || { make rhvoice-reinstall; break; }
+done
 # What a tree built stock before installed in target/ stays there (buildroot never removes what a
 # package put there) and would go into the image: the PCI firmware whose options were dropped above
-# (16 MB; RTL_815X, kept, is the rtl815x files of rtl_nic, the rest came with RTL_8169), RHVoice
-# (dropped above, 13 MB), the stock GUI's binary and data (/usr/sbin/x6200_gui, /usr/share/x6200)
+# (16 MB; RTL_815X, kept, is the rtl815x files of rtl_nic, the rest came with RTL_8169), of RHVoice
+# what the speech does not use (its audio library, GPL and not loaded: speech_engine.c plays the samples itself; its
+# test program; the two voices under non-commercial terms and any voice an earlier build put there), the stock GUI's
+# binary and data (/usr/sbin/x6200_gui, /usr/share/x6200)
 rm -rf $BR/build/target/lib/firmware/{bnx2x,cxgb4,e100,intel,microchip,qed,tigon}
 find $BR/build/target/lib/firmware/rtl_nic -type f ! -name 'rtl815*' -delete 2>/dev/null
-rm -rf $BR/build/target/usr/share/RHVoice $BR/build/target/usr/lib/libRHVoice* $BR/build/target/usr/bin/RHVoice*
+rm -rf $BR/build/target/usr/lib/libRHVoice_audio* $BR/build/target/usr/bin/RHVoice*
+for v in $BR/build/target/usr/share/RHVoice/voices/*/; do
+    case $(basename "$v") in slt|alan|bdl|clb) ;; *) rm -rf "$v" ;; esac
+done
+# each voice comes at 16 and at 24 kHz: speech_engine.c plays 24 kHz, and RHVoice speaks the same with those files
+# alone (tools/speech, with a data folder without them), which halves the voices: 19 MB of 35
+rm -rf $BR/build/target/usr/share/RHVoice/voices/*/16000
 rm -rf $BR/build/target/usr/sbin/x6200_gui $BR/build/target/usr/share/x6200
 # and the RS theme the GUI installed up to v0.3.5 (cut from an Icom RS-BA1 screenshot: not shipped any more)
 rm -rf $BR/build/target/usr/share/x6100/themes

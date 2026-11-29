@@ -6,7 +6,7 @@
  *  segments under it, the VFO and mode icons on the right; what is lit shows, the unlit digit
  *  segments as a faint outline. The layout (drawn in 1248 x 313 units) is stretched a little to fill
  *  the top of the screen. Under it, a spectrum strip (the spectrum itself, screen_main.c; in CW the
- *  decoded text beside it), power, IF, the time and the voltage.
+ *  decoded text beside it), power, IF, the callsign (#292), the time and the voltage.
  *
  *  Copyright (c) 2026 Pavol Calfa OM0WT
  */
@@ -18,6 +18,7 @@
 #include "cw_tune_view.h"
 #include "freq_scale.h"
 #include "info_bar.h"
+#include "main_call.h"
 #include "gui_styles.h"
 #include "radio.h"
 #include "radio_types.h"
@@ -58,6 +59,7 @@ typedef struct {
     bool    cwt, cwt_on;    /* CW with the tuning aid on; a tone locked in the last second */
     int16_t cwt_hz;         /* its offset from the pitch */
     int32_t bw;
+    char    call[16];       /* the callsign under the display, "" none (main_call.h) */
 } lcd_state_t;
 
 static lcd_state_t shown;
@@ -340,7 +342,10 @@ static void digits(int x1, int x2, int y1, int y2, const char cells[9], bool fou
             seg14(&box, seg14_of(ch));
         else
             seg7(&box, ch >= '0' && ch <= '9' ? seven[ch - '0'] : 0);
-        if ((st->one_point ? i == 5 : i == 2 || i == 5) && ch != ' ') {   /* the decimal point; MHz and kHz */
+        /* the decimal point; or after the MHz and the kHz, after the MHz alone with Frequency 14.074000 (#344) */
+        bool pt = st->one_point ? i == 5 : i == 2 || (i == 5 && !param_i_get(cfg_freq_one_dot));
+
+        if (pt && ch != ' ') {
             lv_coord_t t = LV_MAX(UX(dw) / st->thick, fourteen ? 2 : 3);
             point(ox + UX(x1 + i * pitch + dw + (pitch - dw) / 2) - t / 2, oy + UY(y2), t);
         }
@@ -496,6 +501,8 @@ static void plus_info(const lcd_state_t *st) {
     x = text_r(770, 427, s, true, &sony_24);
     snprintf(s, sizeof(s), "%02d:%02dZ", st->minute / 60, st->minute % 60);
     text_r(x - 22, 427, s, true, &sony_24);
+    /* the callsign between them, in the middle */
+    if (st->call[0]) text_c(400, 427, st->call, true, &sony_24);
 }
 
 /* CW: the strip's right half, the newest text in fourteen segments, ending at the right */
@@ -591,6 +598,7 @@ static void read_state(lcd_state_t *st) {
     st->volts10 = (ext >= 3.0f ? ext : bat) * 10 + 0.5f;
     st->minute  = t.tm_hour * 60 + t.tm_min;
     st->bw      = cparam_i_get(cfg_cur_filter_bw);
+    snprintf(st->call, sizeof(st->call), "%s", main_call());
     pthread_mutex_lock(&cw_mux);
     st->cw_seq = cw_seq;
     st->cw     = (st->mode == radio_mode_cw || st->mode == radio_mode_cwr) &&
@@ -600,7 +608,8 @@ static void read_state(lcd_state_t *st) {
     st->cwt    = param_i_get(cfg_cw_tune) && (st->mode == radio_mode_cw || st->mode == radio_mode_cwr);
     st->cwt_on = st->cwt && cw_tune_recent(&hz);
     st->cwt_hz = st->cwt_on ? LV_CLAMP(-99, hz, 99) : 0;
-    st->flags = tx | (param_i_get(cfg_band_split) ? 2 : 0) | (main_screen_freq_locked() ? 4 : 0);
+    st->flags = tx | (param_i_get(cfg_band_split) ? 2 : 0) | (main_screen_freq_locked() ? 4 : 0) |
+                (param_i_get(cfg_freq_one_dot) ? 8 : 0);    /* the points of the frequencies drawn again (#344) */
     st->icons = (param_i_get(cfg_vox_on) ? 1 << I_VOX : 0) | (param_i_get(cfg_atu_enabled) ? 1 << I_ATU : 0) |
                 (param_i_get(cfg_rit) ? 1 << I_RIT : 0) | (param_i_get(cfg_xit) ? 1 << I_XIT : 0) |
                 (param_i_get(cfg_band_split) ? 1 << I_SPLT : 0) | (cparam_i_get(cfg_cur_att) ? 1 << I_ATT : 0) |

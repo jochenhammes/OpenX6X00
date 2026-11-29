@@ -9,9 +9,13 @@ was resampled from the session's rate), the key limit, the hellos refused (rate,
 the hello (ignored) and a second hello (ignored). XARA's way of sending (its x6x00 backend, tools/xara): the audio
 in 10 ms T messages on the wall clock, none ahead of it, the first right after P 1, silence to the end of its PTT
 tail, then P 0: played whole. A digital app opened during a key: stopped, the next key
-refused. An SWR trip during a key: the hold on that band and near its frequency, another band keys (#147); one
+refused. An SWR trip during a key: the hold on that band and near its frequency, another band keys (#147), the
+modem's tries in it said on the screen once, not at each, and the hold ended by the operator (APP > Mail); one
 counted as a key ends is that key's, one counted seconds later another transmission's, no hold. And the radio
-file the Winlink page reads: Winlink's cap of 7 W, 5 W with the X6200 on its battery.
+file the Winlink page reads: Winlink's cap of 7 W, 5 W with the X6200 on its battery. APP > Mail's Connect, step
+by step (#322), and its Listen (#357): the listen file Pat reads, kept fresh while the app looks each second, gone
+when listening ends, what ends it and what refuses it, a call answered only where it listens, none as it ends, and
+a file a GUI before left behind gone as the GUI starts.
 Prints PROTO OK at the end; exits 1 at the first failure.
 Run from `make` (make test).
 """
@@ -30,6 +34,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HDR = struct.Struct("=BBH")
 PLAY_RATE = 44100
 RADIO_FILE = os.path.join(HERE, "build", "radio")     # WINLINK_RADIO_FILE in stub_env.h, from HERE
+LISTEN_FILE = os.path.join(HERE, "build", "listen")   # WINLINK_LISTEN_FILE
 
 
 def fail(msg):
@@ -63,9 +68,11 @@ class Host:
         self.app = os.path.join(tmp, name + ".app")
         self.swr = os.path.join(tmp, name + ".swr")
         self.swr_late = os.path.join(tmp, name + ".swr_late")
+        self.swr_end_file = os.path.join(tmp, name + ".swr_end")
         self.rig_port = rig_port
         env = dict(os.environ, WL_SOCK=self.sock, WL_RIG_PORT=str(rig_port), WL_PLAYED=self.played, WL_TONE="1000",
-                   WL_APP=self.app, WL_SWR=self.swr, WL_SWR_LATE=self.swr_late, **(env or {}))
+                   WL_APP=self.app, WL_SWR=self.swr, WL_SWR_LATE=self.swr_late,
+                   WL_SWR_END=self.swr_end_file, **(env or {}))
         # here: the radio file is build/radio (stub_env.h)
         self.p = subprocess.Popen([os.path.join(HERE, "winlink_host")], env=env, stderr=open(self.log, "w"), cwd=HERE)
         for _ in range(100):
@@ -102,6 +109,10 @@ class Host:
     def swr_trip_late(self):
         """A trip the GUI counts at its next look, outside any key (WL_SWR_LATE)"""
         open(self.swr_late, "w").close()
+
+    def swr_end(self):
+        """The operator ends the SWR hold, as APP > Mail's "Antenna OK" (WL_SWR_END), at the next key"""
+        open(self.swr_end_file, "w").close()
 
     def tune(self, hz):
         """Pat's QSY through the rigctld: its answer, "RPRT 0" once the radio is there"""
@@ -247,6 +258,118 @@ def session(host, gone):
     """Waits until the GUI has seen `gone` clients leave."""
     if not host.wait_log("the modem gone", gone):
         fail("the GUI did not see the modem go")
+
+
+def preset_steps(tmp):
+    """winlink_host with WL_PRESET: winlink_preset(), winlink_preset_at() and winlink_preset_back() as APP > Mail
+    calls them, from 14.105 MHz in CW; a line a step (stubs.c, preset_steps)"""
+    env = dict(os.environ, WL_PRESET="1", WL_SOCK=os.path.join(tmp, "p.sock"), WL_RIG_PORT="14539",
+               WL_APP=os.path.join(tmp, "p.app"))
+    p = subprocess.run([os.path.join(HERE, "winlink_host")], env=env, cwd=HERE, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, text=True, timeout=60)
+    step = {}
+    for line in p.stdout.splitlines():
+        name, _, rest = line.partition(" ")
+        kv, _, why = rest.partition(" why=")
+        step[name] = dict(f.split("=", 1) for f in kv.split())
+        step[name]["why"] = why
+    check(p.returncode == 0 and len(step) == 24, f"every step ran ({len(step)} lines)")
+
+    def at(name, ok, freq, there, **more):
+        s = step.get(name, {})
+        want = {"ok": ok, "freq": str(freq), "at": there, **{k: str(v) for k, v in more.items()}}
+        return {k: s.get(k) for k in want} == want
+
+    check(at("first", "1", 7101500, "1", mode="USB-D", keyed=0, busy=0),
+          f"the first press: on the gateway's 7.101.5 MHz in USB-D, nothing keyed, no connection for TUNE to wait "
+          f"for ({step.get('first')})")
+    check(at("other", "1", 10145000, "1") and at("other-first", "1", 10145000, "0"),
+          "another gateway: tuned there, the first one's press does not count for it")
+    check(at("back", "1", 14105000, "0"), "no call after all: back on 14.105 MHz, where the radio was at first")
+    check(at("turned", "1", 7050000, "0") and at("turned-back", "1", 7050000, "0"),
+          "the dial turned after the first press: the next press tunes again, and leaving keeps the dial")
+    check(at("app", "0", 7050000, "0", why="FT8 is open, close it"), "an app open: not tuned, and why")
+    check(at("far", "0", 7050000, "0", why="not a frequency the radio can tune"), "99 MHz: not tuned, and why")
+    check(at("air", "1", 7101500, "1", keyed=1) and at("air-over", "1", 14105000, "0", keyed=0),
+          "the way back asked during the modem's last frame: made once the radio is off the air")
+    check(at("again", "1", 7101500, "1") and at("pat-qsy", "1", 7101500, "1", why="RPRT 0")
+          and at("pat-back", "1", 7101500, "1", why="RPRT 0") and at("over", "1", 14105000, "0"),
+          "the second press: Pat's QSY finds the radio there, its tune back leaves it there, then back on "
+          "14.105 MHz")
+    soon = "Pat just tuned the radio for a connection, try again in a moment"
+    check(at("pat-soon", "0", 14105000, "0", why=soon),
+          "a first press within 4 s of a tune of Pat's (a connection begins, Pat not dialing yet): the radio stays")
+    check(at("web-press", "0", 7101500, "0", why=soon),
+          "a first press for another gateway as the web mailbox's connection begins: the radio is not moved under it")
+    check(at("retry", "1", 14105000, "0"),
+          "the same gateway again 4 s later: Pat's tune of the last connection does not keep the way back")
+    check(at("web", "1", 7101500, "0", why="RPRT 0"),
+          "a connection from the web mailbox on that frequency after the first press: the radio is left to it")
+    check(at("air-first", "0", 14105000, "0", why="the radio is on the air"), "on the air: no first press")
+    check(at("stay", "1", 7101500, "0", mode="USB-D", keyed=0) and at("stay-back", "1", 7101500, "0", mode="USB-D"),
+          f"After call: Stay (#336): the radio is left on the gateway's 7.101.5 MHz in USB-D, and a way back asked "
+          f"later moves nothing ({step.get('stay')}, {step.get('stay-back')})")
+    check(at("stay-again", "1", 7101500, "1") and at("stay-home", "1", 7101500, "0"),
+          "Stay: a press there is a first one again, and going back from it is to that frequency")
+    check(at("stay-air", "1", 7101500, "0", keyed=0),
+          "Stay as the modem's last frame is on the air: still there once it is over")
+
+
+def listen_steps(tmp):
+    """winlink_host with WL_LISTEN: winlink_listen_start(), _keep() and _stop() as APP > Mail's Listen calls them, and a
+    modem of its own on the socket keying as calls come in; a line a step (stubs.c, listen_steps)"""
+    env = dict(os.environ, WL_LISTEN="1", WL_SOCK=os.path.join(tmp, "l.sock"), WL_RIG_PORT="14542",
+               WL_APP=os.path.join(tmp, "l.app"))
+    env.pop("WL_TX_NO", None)
+    p = subprocess.run([os.path.join(HERE, "winlink_host")], env=env, cwd=HERE, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, text=True, timeout=120)
+    step = {}
+    for line in p.stdout.splitlines():
+        name, _, rest = line.partition(" ")
+        kv, _, why = rest.partition(" why=")
+        step[name] = dict(f.split("=", 1) for f in kv.split())
+        step[name]["why"] = why
+    check(p.returncode == 0 and len(step) == 25, f"every step ran ({len(step)} lines)")
+
+    def at(name, ok, hz, file, **more):
+        s = step.get(name, {})
+        want = {"ok": ok, "hz": str(hz), "file": file, **{k: str(v) for k, v in more.items()}}
+        return {k: s.get(k) for k in want} == want
+
+    check(at("start", "1", 7101500, "ardop", fresh=1, mode="USB-D"),
+          f"Listen in CW on 7.101.5 MHz: USB-D, and the file says ardop to Pat ({step.get('start')})")
+    check(at("keep", "1", 7101500, "ardop", fresh=1), "each second's look keeps it fresh")
+    check(at("stale", "1", 7101500, "ardop", fresh=0) and at("kept", "1", 7101500, "ardop", fresh=1),
+          "no look for 3.6 s (the GUI hangs): stale, which Pat takes for none; the next look stamps it again")
+    check(at("xit", "0", 0, "none", why="XIT is set (+50 Hz)"), "XIT set while listening: it stops, the file gone")
+    check(at("dial", "0", 0, "none", why="the radio left 7.101.500 MHz"), "the dial turned: it stops")
+    check(at("mode", "0", 0, "none", why="the radio is in CW, not USB-D"), "another mode: it stops")
+    check(at("dark", "0", 0, "none", why="the screen is dark") and at("dark-start", "0", 0, "none"),
+          "the screen dark (Screen off, POWER): it stops, and does not start")
+    check(at("stop", "1", 0, "none"), "Listen off: the file gone at once")
+    check(at("rit", "0", 0, "none", why="RIT is set (+100 Hz)"), "RIT set: not started")
+    check(at("app", "0", 0, "none", why="FT8 is open, close it"), "an app holds the radio: not started")
+    check(at("tx-no", "0", 0, "none", why="7.102.000 MHz: outside the band plan"),
+          "where the radio may not transmit: not started")
+    check(at("locked", "0", 0, "none", mode="CW", why="the radio is in CW and an app holds the mode"),
+          "CW held by an app: not started, the mode kept")
+    check(at("telnet", "0", 0, "none", why="no modem Pat listens with"), "a transport of no modem here: not started")
+    check(at("air", "0", 0, "none", why="the radio is on the air"), "on the air: not started")
+    check(at("pat-soon", "0", 0, "none", why="Pat just tuned the radio for a connection, try again in a moment"),
+          "Pat tuned the radio a moment ago (a connection begins): not started")
+    check(at("answer", "1", 7101500, "ardop", key=1), "a call answered: the key goes out where it listens")
+    check(at("moved", "1", 7101500, "ardop", freq=7102000, key=0,
+             why="the radio left the listening frequency 7.101.500 MHz"),
+          "the dial turned before the app's next look: no key there")
+    check(at("session", "1", 0, "none", key=1), "Listen off during a session that came in: its keys go on")
+    check(at("ended", "1", 0, "none", key=0, why="P2P listening was just turned off")
+          and at("ended-again", "1", 0, "none", key=0, why="P2P listening was just turned off"),
+          "a call the modem took as listening ended, before Pat told it: its keys refused, each try again")
+    check(at("quiet", "1", 0, "none", key=1), "the modem quiet for 10 s: keys go out again")
+    check(at("pat-key", "1", 7101500, "ardop", freq=10145000, key=1)
+          and at("pat-keep", "0", 0, "none", why="Pat tuned the radio for a connection"),
+          "Pat's QSY for a connection from the web mailbox while listening: its key goes out there, and listening "
+          "stops at the app's next look")
 
 
 def main():
@@ -478,6 +601,38 @@ def main():
             played, stopped = host.wait_played(tx)
             check(not stopped, f"keys there ({len(played)} samples)")
 
+            print("the modem's tries in the hold: the screen says it once a minute, not at each try; the operator "
+                  "ends the hold (APP > Mail): the next key goes out")
+            check(host.tune(7300000) == "RPRT 0", "back to 7.300.000 MHz, in the hold")
+            said = "Winlink: no TX, high SWR near 7.250.000 MHz, the hold ends in 5 min"
+            before = host.text().count(said)
+            refused = host.text().count("winlink: not keyed, high SWR near 7.250.000 MHz")
+            for i in range(3):
+                m.transmit(12000, 0.5)
+                check(host.wait_log("winlink: not keyed, high SWR near 7.250.000 MHz", refused + i + 1),
+                      f"try {i + 1}: refused")
+            time.sleep(4)       # past the 3 s the other refusals are said again after
+            m.transmit(12000, 0.5)
+            check(host.wait_log("winlink: not keyed, high SWR near 7.250.000 MHz", refused + 4), "try 4: refused")
+            time.sleep(0.5)
+            check(host.text().count(said) == max(before, 1),
+                  f"said once on the screen for the four tries ({host.text().count(said)})")
+            check(host.played_count() == tx, "and none keyed")
+            host.swr_end()
+            m.transmit(12000, 0.5)
+            tx += 1
+            played, stopped = host.wait_played(tx)
+            check(not stopped, f"the hold ended by the operator: the next key goes out ({len(played)} samples)")
+            check(host.wait_log("winlink: the SWR hold near 7.250.000 MHz released by the operator"), "said in the log")
+            check(host.wait_log("Winlink: TX near 7.250.000 MHz again"), "and on the screen")
+            ok, radio = host.wait_radio({"swr_hold": "0"})
+            check(ok, f"the radio file: no hold ({radio})")
+            check(host.tune(7400000) == "RPRT 0", "back to 7.400.000 MHz")
+            m.transmit(12000, 0.5)
+            tx += 1
+            played, stopped = host.wait_played(tx)
+            check(not stopped, f"keys there, for the next part ({len(played)} samples)")
+
             print("a trip counted as a key ends is that key's, one 2.5 s later another transmission's (#147)")
             host.swr_trip_late()
             m.transmit(12000, 0.5)
@@ -547,6 +702,38 @@ def main():
         finally:
             host.stop()
 
+        print("a key in CW with no QSY before it: USB-D set for it, then keyed")
+        host = Host(tmp, "f", rig_port=14537, env={"WL_MODE": "4"})
+        try:
+            m = Modem(host.sock)
+            m.send("H", 2, [12000, 30])
+            check(host.wait_log("protocol 2, 12000 Hz"), "the hello")
+            ok, radio = host.wait_radio({"modem": "connected", "mode": "CW"})
+            check(ok, f"the radio file says CW before the key ({radio})")
+            m.transmit(12000, 0.5)
+            check(host.wait_log("winlink: CW to USB-D for the modem's key"), "USB-D set for the key, the log says so")
+            ok, radio = host.wait_radio({"mode": "USB-D"})
+            check(ok, f"the radio file says USB-D after it ({radio})")
+            check(host.wait_played(1) and "not keyed" not in host.text(), "the key went out")
+            m.close()
+        finally:
+            host.stop()
+
+        print("a key in CW while an app holds the mode: refused, the page told why")
+        host = Host(tmp, "g", rig_port=14538, env={"WL_MODE": "4", "WL_MODE_LOCKED": "1"})
+        try:
+            m = Modem(host.sock)
+            m.send("H", 2, [12000, 30])
+            check(host.wait_log("protocol 2, 12000 Hz"), "the hello")
+            why = "the radio is in CW, not USB-D (an app holds the mode)"
+            m.transmit(12000, 0.5)
+            check(host.wait_log("winlink: not keyed, " + why), "the key refused, the log says why")
+            ok, radio = host.wait_radio({"refused": why, "mode": "CW"})
+            check(ok and host.played_count() == 0, f"the page's refused line says it, CW kept, nothing played ({radio})")
+            m.close()
+        finally:
+            host.stop()
+
         print("a transverter's TX power limit of 0.5 W: PWR no higher, and said as the transverter's (#104)")
         host = Host(tmp, "c", rig_port=14534, env={"WL_PWR_MAX": "0.5", "WL_PWR_XVTR": "0.5"})
         try:
@@ -556,6 +743,20 @@ def main():
                                          "cap_transverter": "1"})
             check(ok, f"the radio file: Winlink's cap 0.5 W, the transverter's, not the battery's ({radio})")
             m.close()
+        finally:
+            host.stop()
+
+        print("APP > Mail's Connect: the first press tunes and sends nothing, the second calls (#322)")
+        preset_steps(tmp)
+
+        print("APP > Mail's Listen: Pat answers P2P calls only while the app listens (#357)")
+        listen_steps(tmp)
+        os.makedirs(os.path.dirname(LISTEN_FILE), exist_ok=True)
+        with open(LISTEN_FILE, "w") as f:
+            f.write("transport=ardop\nhz=7101500\ncall=N0BBB\nup_ms=1\n")
+        host = Host(tmp, "h", rig_port=14543)
+        try:
+            check(not os.path.exists(LISTEN_FILE), "a listen file a GUI before left behind: gone as the GUI starts")
         finally:
             host.stop()
     print("PROTO OK")
